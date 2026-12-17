@@ -39,6 +39,10 @@ _make_stub(
 import homeassistant.components.camera as _cam
 _cam.Camera = object  # type: ignore[attr-defined]
 
+_make_stub("homeassistant.components.http")
+import homeassistant.components.http as _http
+_http.HomeAssistantView = object  # type: ignore[attr-defined]
+
 import homeassistant.helpers.entity_platform as _ep
 _ep.AddEntitiesCallback = object  # type: ignore[attr-defined]
 
@@ -87,6 +91,11 @@ _er.async_entries_for_config_entry = lambda *a, **kw: []  # type: ignore[attr-de
 import homeassistant.helpers.aiohttp_client as _aiohttp_client
 _aiohttp_client.async_get_clientsession = lambda *a, **kw: None  # type: ignore[attr-defined]
 
+_make_stub("homeassistant.util.dt")
+from datetime import timezone as _timezone
+import homeassistant.util.dt as _dt_util
+_dt_util.DEFAULT_TIME_ZONE = _timezone.utc  # type: ignore[attr-defined]
+
 import homeassistant.helpers.storage as _storage
 
 
@@ -98,6 +107,9 @@ class _Store:
         return None
 
     async def async_save(self, *a, **kw):
+        return None
+
+    def async_delay_save(self, *a, **kw):
         return None
 
     async def async_remove(self):
@@ -212,6 +224,9 @@ _selector.SelectSelectorConfig = lambda **kw: kw  # type: ignore[attr-defined]
 _selector.SelectSelectorMode = types.SimpleNamespace(DROPDOWN="dropdown", LIST="list")  # type: ignore[attr-defined]
 _selector.SelectSelector = _SelectorBase  # type: ignore[attr-defined]
 _selector.BooleanSelector = _SelectorBase  # type: ignore[attr-defined]
+_selector.TextSelector = _SelectorBase  # type: ignore[attr-defined]
+_selector.TextSelectorConfig = lambda **kw: kw  # type: ignore[attr-defined]
+_selector.TextSelectorType = types.SimpleNamespace(PASSWORD="password", TEXT="text")  # type: ignore[attr-defined]
 
 
 _make_stub(

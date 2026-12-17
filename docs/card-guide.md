@@ -16,8 +16,8 @@ transition entirely in the browser. The server renders one still per slide
 change; the card handles transitions in CSS.
 
 The card is registered automatically when the integration loads; you do **not**
-need to add it as a HACS frontend repository or configure a Lovelace resource
-manually. After installing or upgrading, hard-refresh the dashboard once
+need to install a separate card from the Marketplace or HACS, or add a dashboard
+resource manually. After installing or upgrading, hard-refresh the dashboard once
 (Ctrl+Shift+R) so the browser picks up the script.
 
 A visual editor is available: pick **Album Slideshow** from the card picker
@@ -129,6 +129,8 @@ fit: auto                   # auto | cover | contain
                             # auto inherits the camera's fill_mode (cover / contain / blur)
 background: '#000'          # color shown behind contained images
 tap_action: none            # none | more-info
+videos: true                # play videos and Live Photo motion; false shows only stills
+video_audio: off            # off | muted (tap to unmute) | on
 photo_controls: on_demand
 caption:                    # overlay selected photo metadata
   show: [date, location]    #   fields below; order = display order
@@ -147,6 +149,8 @@ caption:                    # overlay selected photo metadata
 
 - `transition: random` picks a different effect per slide and avoids repeating the previous one. Effects are `none`, `fade`, `slide-left`, `slide-right`, `slide-up`, `slide-down`, `wipe-left`, `wipe-right`, and `zoom`; `duration` and `easing` control the timing.
 - `fit: auto` reads the camera's `fill_mode` attribute. `blur` renders the slide as `contain` plus a blurred backdrop layer behind it.
+- `videos` (default `true`) plays [video slides](provider-setup.md#immich-videos) over the camera's poster frame, and Live Photo motion over its still, pausing them with the slideshow. Set it to `false` for a card that should only show stills, for example on a slow tablet.
+- `video_audio` (default `off`) controls video sound. `muted` starts videos silent and shows a speaker button in the top-left corner; tap it to turn sound on. `on` plays videos with sound when the browser allows it. Browsers only allow sound once the page has been tapped or clicked, so if sound is blocked the video plays muted and the same button appears. In both modes the button's last choice applies to later videos until the page reloads. Kiosk browsers such as Fully Kiosk usually have their own setting to allow autoplay with sound. (`true` and `false` from earlier versions mean `on` and `off`.)
 - `photo_controls` defaults to Off. See [Hide Photos From a Slideshow](#hide-photos-from-a-slideshow) for toolbar modes, gestures, paired-photo choices, and restore behavior.
 - **Caption overlays:** use `captions:` for multiple independently styled overlays; the original single `caption:` configuration still works. Omit both to disable captions, or set `captions: []`. Availability varies by [provider](provider-setup.md#choose-a-provider), and missing fields are skipped. Google enrichment supplies descriptions and camera metadata; generic Media Source has no equivalent metadata path. On a pair, `per_image: true` anchors each photo's own metadata to its half; set it to `false` for a single caption over the whole frame.
 - `date_format` accepts a preset name or a custom token string. Presets are locale-aware (they follow your Home Assistant language). Example custom format: `'D MMMM YYYY'` -> `29 July 2023`. The `REL` token inserts relative time, so `'D MMMM YYYY - REL'` -> `29 July 2023 - 3 years ago`.
@@ -172,6 +176,10 @@ Choose these in a caption's **Content > Add** picker, or list them in `caption.s
 | `aperture_f_number` | Aperture, such as `f/1.7` |
 | `iso` | ISO sensitivity, such as `ISO 116` |
 | `exposure_time_seconds` | Exposure, such as `1/125 s` or `2.5 s` |
+| `filename` | The original file name, such as `IMG_1234.HEIC` |
+| `path` | The file's path on the Immich server, such as `/usr/src/app/upload/library/admin/2024/IMG_1234.HEIC` (Immich only) |
+| `video_duration` | For a video slide, the clip's length, such as `1:50` |
+| `video_version` | For a video slide, whether Immich is serving its transcoded copy or the original, and the stream's average bitrate, such as `Transcoded video · 3.1 Mbps` (Immich only) |
 
 Exposure fractions are rounded for readability. Numeric metadata must be
 available as a positive finite number; missing or invalid values leave no empty
@@ -256,6 +264,10 @@ Full-screen or kiosk display and automatic screensaver activation are provided
 by your dashboard, browser, or device configuration, not by the card. The card
 supplies the slideshow and captions; it does not turn screensaver mode on.
 
+To fill the screen edge to edge, set the camera's **Aspect ratio** to your
+screen's shape and the card's `aspect_ratio` to the same value, for example
+5:3 and `5/3` for a 2000x1200 tablet.
+
 ### Weather Captions
 
 Select **Weather** in a caption's **Content > Add** picker, then choose the required
@@ -263,7 +275,7 @@ Select **Weather** in a caption's **Content > Add** picker, then choose the requ
 `sensor.*` entity. No source is chosen automatically and no new sensor is created.
 
 A weather entity displays its localized condition and current temperature,
-such as "Partly cloudy, 22.5 C". A sensor displays its state with its configured
+such as "Partly cloudy, 22.5 °C". A sensor displays its state with its configured
 units. The caption follows that entity's HA updates, including while a photo
 is paused, without fetching or changing the slide. A missing, unknown, or
 unavailable source leaves the weather line hidden. Other selected caption
@@ -273,9 +285,9 @@ For a weather entity, **Weather display** (`weather_display`) chooses the format
 
 | `weather_display` | Example |
 |---|---|
-| `condition_temperature` (default) | Partly cloudy, 22.5 C |
-| `icon_temperature` | A colored partly cloudy icon, then 22.5 C |
-| `temperature` | 22.5 C |
+| `condition_temperature` (default) | Partly cloudy, 22.5 °C |
+| `icon_temperature` | A colored partly cloudy icon, then 22.5 °C |
+| `temperature` | 22.5 °C |
 
 The icon scales with the caption's font size and gets a drop shadow when
 **Text shadow** is on. After sunset (from `sun.sun`), partly cloudy shows a
@@ -312,14 +324,17 @@ adds photo details without creating any sensor entities. The default remains
 `[date, location]` when captions are enabled without a field selection.
 
 For Google location captions, enable both [location privacy options](provider-setup.md#google-location-and-privacy)
-in the integration's Configure dialog, then select `location` in the card.
+under the slideshow's **Configure > Photo metadata and privacy**, then select
+`location` in the card.
 GPS reading alone supplies coordinates as attributes, not a place-name caption.
 Both location options are off by default and independent of camera metadata.
 
-The card editor also exposes **Custom lookback days** and **Shuffle age bias**
-under Slideshow settings when the corresponding modes are selected. These are
-integration controls, not card YAML settings. See the
-[lookback and shuffle reference](reference.md#custom-lookback-and-age-bias).
+The card editor also exposes **Custom lookback days**, **Shuffle age bias**,
+and **Blur brightness** under Slideshow settings when the corresponding modes
+are selected (a custom date filter, random order, and the Blur fill mode).
+These are integration controls, not card YAML settings. See the
+[lookback and shuffle reference](reference.md#custom-lookback-and-age-bias)
+and the [fill modes](reference.md#fill-modes).
 
 See the [rendering reference](reference.md#rendering-options) for fill modes,
 orientation pairing, aspect ratios, and transparent dividers.

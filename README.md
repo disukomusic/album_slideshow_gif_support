@@ -5,6 +5,7 @@ THIS FORK IS VERY MEMORY HUNGRY! CONSIDER LOWERING THE BUFFER SETTINGS AND LOWER
 
 [![GitHub Release](https://img.shields.io/github/v/release/eyalgal/album_slideshow)](https://github.com/eyalgal/album_slideshow/releases)
 [![GitHub Downloads](https://img.shields.io/github/downloads/eyalgal/album_slideshow/total.svg)](https://github.com/eyalgal/album_slideshow/releases)
+[![Integration Usage](https://img.shields.io/badge/dynamic/json?color=41BDF5&logo=home-assistant&label=integration%20usage&suffix=%20installs&cacheSeconds=15600&url=https://analytics.home-assistant.io/custom_integrations.json&query=$.album_slideshow.total)](https://analytics.home-assistant.io/custom_integrations.json)
 [![Community Forum](https://img.shields.io/badge/Community-Forum-5294E2.svg)](https://community.home-assistant.io/t/album-slideshow-google-photos-local/996986)
 [![Buy Me A Coffee](https://img.shields.io/badge/buy_me_a-coffee-yellow)](https://www.buymeacoffee.com/eyalgal)
 
@@ -27,13 +28,15 @@ Assistant entities.
 ## Features
 
 - Automatic slideshows with adjustable timing, album refresh, and manual Previous/Next.
-- Pause/resume and a configurable rendered-frame buffer for quick navigation.
+- Pause/resume, an optional pause while no dashboard is showing the slideshow, and a configurable rendered-frame buffer for quick navigation.
 - Hide and restore photos per slideshow without changing the source library.
 - Optional on-demand or always-visible navigation and photo-management controls.
-- Pair portrait or landscape photos, choose cover/contain/blur, and set the aspect ratio.
+- Pair portrait or landscape photos, optionally from the same day in other years;
+  choose cover, contain, or blur with adjustable blur brightness; and set the aspect ratio.
 - Browser-side transitions and date, location, or description captions when the source provides them.
 - Clock, date, and weather captions, with optional colored weather icons.
 - Random or album order, capture/upload date ordering, and date filters including **On this day**.
+- Optional Immich video and Live Photo playback in the dashboard card, with sound.
 
 <a id="-image-sources"></a><a id="️-setup-guide"></a>
 ## Supported Sources
@@ -44,7 +47,7 @@ sources provide dates, locations, and descriptions.
 
 | Source | Connection |
 |--------|------------|
-| <a id="google-photos"></a>[Google Photos](docs/provider-setup.md#google-photos) | Shared album link |
+| <a id="google-photos"></a>[Google Photos](docs/provider-setup.md#google-photos) | One or more shared album links ([combined](docs/provider-setup.md#combining-several-albums)) |
 | <a id="immich"></a><a id="choosing-what-to-show"></a><a id="image-quality"></a><a id="notes"></a>[Immich](docs/provider-setup.md#immich) | Server URL and API key; albums, people, favorites, or search |
 | <a id="photoprism"></a><a id="choosing-what-to-show-1"></a><a id="image-quality-1"></a><a id="notes-1"></a>[PhotoPrism](docs/provider-setup.md#photoprism) | App password or account; albums, people, favorites, or search |
 | <a id="icloud-shared-album"></a><a id="image-quality-2"></a><a id="notes-2"></a><a id="troubleshooting-slow-legacy-albums"></a>[iCloud](docs/provider-setup.md#icloud-shared-album) | Public Shared Album link |
@@ -58,14 +61,16 @@ sources provide dates, locations, and descriptions.
 <a id="-installation"></a>
 ## Installation
 
-### HACS (recommended)
+<a id="hacs-recommended"></a>
+### Marketplace or HACS (recommended)
 
-1. Find **Album Slideshow** in HACS and download it.
+1. Find **Album Slideshow** in **Settings > Marketplace** and install it. On
+   Home Assistant 2026.10 or older, find it in HACS and download it.
 2. Restart Home Assistant.
 3. Go to **Settings > Devices & services > Add Integration**, choose
    **Album Slideshow**, and follow the setup guide for your source above.
 
-[![Open Album Slideshow in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=eyalgal&repository=album_slideshow)
+[![Open Album Slideshow in the Marketplace](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=eyalgal&repository=album_slideshow)
 
 ### Manual Installation
 
@@ -78,16 +83,19 @@ sources provide dates, locations, and descriptions.
 <a id="upgrading-to-v1110"></a>
 ### Updating
 
-Update through HACS, restart Home Assistant, and reload the dashboard.
+Install the update from **Settings > Updates** (or HACS on Home Assistant
+2026.10 or older), restart Home Assistant, and reload the dashboard.
 See the [release notes](https://github.com/eyalgal/album_slideshow/releases)
 for version-specific upgrade instructions.
 
 <a id="-album-slideshow-card"></a>
 ## Add a Dashboard Card
 
+<img src="https://raw.githubusercontent.com/eyalgal/album_slideshow/main/docs/weather-caption.jpg" alt="Photo with a weather icon and temperature, a clock, and the photo's date and place" width="500">
+
 In the dashboard editor, add an **Album Slideshow** card and select your camera.
-The card is registered automatically; no separate HACS frontend installation or
-manual resource entry is needed. Hard-refresh the dashboard after an upgrade
+The card is registered automatically; no separate card download or manual
+resource entry is needed. Hard-refresh the dashboard after an upgrade
 if the new card script has not loaded.
 
 ### Minimal Example
@@ -113,6 +121,15 @@ the hidden list. Exclusions persist per slideshow and never change the source
 library. See the [hide/restore guide](docs/card-guide.md#hide-photos-from-a-slideshow)
 for gestures, paired-photo choices, and storage safeguards.
 
+## Use With View Assist
+
+The slideshow camera can also be the background of a
+[View Assist](https://github.com/dinki/View-Assist) display. View Assist's
+[Album Slideshow & Gesture Controls](https://dinki.github.io/View-Assist/docs/community-contributions/cc-sentences/album-slideshow)
+blueprints add swipe gestures and keep the background in sync with the camera.
+Without the sync blueprint, the background can lag behind the camera, so
+**Previous slide** and **Next slide** may seem to jump to a different photo.
+
 ## Settings and Automation
 
 <a id="-runtime-configuration"></a><a id="-filter--order-by-date"></a>
@@ -122,7 +139,7 @@ for gestures, paired-photo choices, and storage safeguards.
 - [Rendering options](docs/reference.md#rendering-options): pairing, fill modes, aspect ratios, and transparent dividers.
 
 <a id="-pause--resume"></a>
-- [Pause and navigation](docs/reference.md#pause-and-navigation): manual navigation while paused and the rendered-frame buffer.
+- [Pause and navigation](docs/reference.md#pause-and-navigation): manual navigation while paused, pausing when not viewed, and the rendered-frame buffer.
 
 <a id="-entities-created"></a><a id="-camera"></a><a id="-buttons"></a><a id="-sensors"></a>
 - [Entities](docs/reference.md#entities-created): camera, buttons, and diagnostic sensors.
@@ -136,7 +153,7 @@ for gestures, paired-photo choices, and storage safeguards.
 <a id="️-limitations"></a><a id="general"></a>
 ## Limitations and Troubleshooting
 
-- Still images only; video playback is not supported.
+- Videos play only from Immich, and only in the Album Slideshow card; other sources show still images.
 - <a id="-exif--location-local--nas--immich--photoprism--synology--nextcloud--ente"></a>Metadata varies by source. See [provider capabilities](docs/provider-setup.md#choose-a-provider) and the [EXIF privacy settings](docs/provider-setup.md#exif-capture-date-and-location).
 - HEIC/HEIF support depends on the codecs available in your Home Assistant installation.
 - <a id="google-photos-1"></a>See [Google Photos limits](docs/provider-setup.md#google-photos-limits), including the scraper fallback and cached albums.

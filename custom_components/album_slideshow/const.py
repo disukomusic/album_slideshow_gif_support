@@ -8,6 +8,9 @@ SERVICE_LIST_HIDDEN_PHOTOS = "list_hidden_photos"
 
 CONF_PROVIDER = "provider"
 CONF_ALBUM_URL = "album_url"
+# Google Photos entries that combine several shared albums store the full
+# list here; ``album_url`` keeps holding the first link.
+CONF_ALBUM_URLS = "album_urls"
 CONF_ALBUM_NAME = "album_name"
 CONF_LOCAL_PATH = "local_path"
 CONF_RECURSIVE = "recursive"
@@ -58,6 +61,13 @@ IMMICH_IMAGE_SIZE_OPTIONS = [
     IMMICH_IMAGE_ORIGINAL,
 ]
 DEFAULT_IMMICH_IMAGE_SIZE = IMMICH_IMAGE_PREVIEW
+# Immich option: include video assets. The camera still renders a poster
+# frame for each video; the dashboard card plays the clip on top of it.
+CONF_IMMICH_INCLUDE_VIDEOS = "immich_include_videos"
+DEFAULT_IMMICH_INCLUDE_VIDEOS = False
+# Immich option: play a Live Photo's motion clip over its still.
+CONF_IMMICH_LIVE_PHOTOS = "immich_live_photos"
+DEFAULT_IMMICH_LIVE_PHOTOS = False
 # Local-folder option: when True (default) the coordinator does best-effort
 # reverse geocoding of EXIF GPS coordinates via the public Nominatim
 # (OpenStreetMap) endpoint and exposes a human-readable ``location``
@@ -69,6 +79,11 @@ DEFAULT_REVERSE_GEOCODE = True
 # Assistant's configured country.
 CONF_HIDE_HOME_COUNTRY = "hide_home_country"
 DEFAULT_HIDE_HOME_COUNTRY = False
+# Immich option: replace the service's own place names with OpenStreetMap's,
+# which follow town boundaries (Immich names the nearest town in its list).
+# Only applies while reverse geocoding is on.
+CONF_OSM_PLACE_NAMES = "osm_place_names"
+DEFAULT_OSM_PLACE_NAMES = False
 
 PROVIDER_GOOGLE_SHARED = "google_shared"
 PROVIDER_LOCAL_FOLDER = "local_folder"
@@ -325,8 +340,11 @@ MISSING_DATE_OPTIONS = [
 DEFAULT_MISSING_DATE_MODE = MISSING_DATE_USE_UPLOADED
 
 DEFAULT_SLIDE_INTERVAL = 60
+MAX_SLIDE_INTERVAL = 86400
 DEFAULT_REFRESH_HOURS = 24
 DEFAULT_FILL_MODE = FILL_BLUR
+# Brightness (%) of the blurred background in Blur fill mode.
+DEFAULT_BLUR_BRIGHTNESS = 100
 DEFAULT_ORIENTATION_MISMATCH_MODE = ORIENTATION_MISMATCH_PAIR
 DEFAULT_ORDER_MODE = ORDER_RANDOM
 DEFAULT_SHUFFLE_AGE_BIAS = 0
@@ -340,6 +358,14 @@ DEFAULT_PAIR_DIVIDER_COLOR = "#FFFFFF"
 # search; a positive value switches to a shuffled search that excludes the
 # cooldown zone around the current index.
 DEFAULT_PAIR_MIN_GAP_PERCENT = 0
+# How a paired slide's second photo is chosen. ``default`` keeps the search
+# above; ``same_day_other_years`` first looks for a photo taken on the same
+# calendar day in another year, falling back to the search above when there
+# is none.
+PAIR_PARTNER_DEFAULT = "default"
+PAIR_PARTNER_SAME_DAY = "same_day_other_years"
+PAIR_PARTNER_OPTIONS = [PAIR_PARTNER_DEFAULT, PAIR_PARTNER_SAME_DAY]
+DEFAULT_PAIR_PARTNER = PAIR_PARTNER_DEFAULT
 DEFAULT_RECURSIVE = True
 # Per-album download cache. Multiple albums add up: 4 × 150 MB = 600 MB
 # of just-in-case downloaded JPEGs. 75 MB caches roughly 10-20 photos
@@ -351,6 +377,19 @@ DEFAULT_IMAGE_CACHE_MB = 75
 # Previous/Next can swap these JPEGs immediately without downloading,
 # composing, or encoding during the button press.
 DEFAULT_NAVIGATION_BUFFER_SIZE = 2
+# A video slide stays up for the clip's length, capped by this setting.
+# Very short clips are held (and looped by the card) for the minimum so a
+# one-second clip doesn't flash past.
+DEFAULT_VIDEO_MAX_SECONDS = 60
+MAX_VIDEO_MAX_SECONDS = 3600
+MIN_VIDEO_HOLD_SECONDS = 5
+# "Pause when not viewed": each visible card checks in every
+# VIEWER_HEARTBEAT_SECONDS (the card hard-codes the same value); the
+# slideshow holds once nothing has checked in for VIEWER_GRACE_SECONDS, so
+# one or two missed check-ins or a page reload never pause it.
+VIEWER_HEARTBEAT_SECONDS = 20
+VIEWER_GRACE_SECONDS = 60
+WS_VIEWER_HEARTBEAT = "album_slideshow/viewer_heartbeat"
 
 MAX_RESOLUTION_OPTIONS = ["480p", "720p", "1080p", "1440p", "4K (2160p)", "original"]
 DEFAULT_MAX_RESOLUTION = "1080p"

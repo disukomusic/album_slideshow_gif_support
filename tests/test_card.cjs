@@ -6,7 +6,7 @@ const test = require("node:test");
 
 const filename = path.join(__dirname, "../custom_components/album_slideshow/www/album-slideshow-card.js");
 const source = fs.readFileSync(filename, "utf8");
-const context = vm.createContext({ console });
+const context = vm.createContext({ console, setInterval: () => 0, clearInterval: () => {} });
 vm.runInContext(source.slice(0, source.indexOf("\ndefineAlbumSlideshowCards();")), context);
 const PhotoControls = vm.runInContext("PhotoControls", context);
 const Card = vm.runInContext("createAlbumSlideshowCardClass(class {})", context);
@@ -573,6 +573,50 @@ test("a replacement frame clears the preparing placeholder after hiding", () => 
   assert.equal(elements.has("placeholder"), false);
   assert.equal(elements.get("a").src, "/camera.jpg?frame=3");
   assert.equal(JSON.stringify(card._displayedPhotoIds), '["replacement-photo"]');
+});
+
+test("the photo on screen stays while the slideshow reloads", () => {
+  const requests = [];
+  const elements = new Map();
+  const makeElement = () => ({
+    src: "",
+    classList: { add() {}, remove() {} },
+    removeAttribute(name) { if (name === "src") this.src = ""; },
+    replaceChildren() {},
+    appendChild(element) { elements.set(element.id, element); },
+    remove() { elements.delete(this.id); },
+  });
+  for (const id of ["a", "b", "blur-a", "blur-b", "captions", "stage"]) {
+    elements.set(id, makeElement());
+  }
+  context.document = { createElement: makeElement };
+  context.Image = class { constructor() { requests.push(this); } };
+  const card = Object.create(Card.prototype);
+  card._config = { entity: "camera.test", fit: "contain", transition: "none" };
+  card.shadowRoot = { getElementById: id => elements.get(id) };
+  card._hiddenRevision = 0;
+  card._loadGeneration = 0;
+  card._lastFrameId = 40;
+  card._lastEntityPicture = "/camera.jpg?frame=40";
+  card._displayedPhotoIds = ["on-screen"];
+  card._showing = "a";
+  card._holdSwapsUntil = 0;
+  elements.get("a").src = card._lastEntityPicture;
+  const state = { attributes: {} };
+  card._hass = { states: { "camera.test": state } };
+  // Unavailable while the integration reloads, then a moment with no frame yet.
+  card._maybeSwap();
+  state.attributes = { frame_id: 0, hidden_revision: 0, displayed_photo_ids: [], entity_picture: "/camera.jpg?frame=0" };
+  card._maybeSwap();
+  assert.equal(elements.has("placeholder"), false);
+  assert.equal(elements.get("a").src, "/camera.jpg?frame=40");
+  assert.equal(requests.length, 0);
+  state.attributes = { frame_id: 1, hidden_revision: 0, displayed_photo_ids: ["next"], entity_picture: "/camera.jpg?frame=1" };
+  card._maybeSwap();
+  assert.equal(requests.length, 1);
+  requests[0].onload();
+  assert.equal(elements.get(card._showing).src, "/camera.jpg?frame=1");
+  assert.equal(JSON.stringify(card._displayedPhotoIds), '["next"]');
 });
 
 test("old image requests cannot reveal a frame after exclusion invalidation", () => {
@@ -1575,4 +1619,667 @@ test("tile-style content picker reorder persists only the targeted caption", () 
     editor._moveCaptionContent(0, { stopPropagation() {}, detail: { oldIndex, newIndex } });
   }
   assert.equal(saved.length, 1);
+});
+
+test("re-rendering the same photo fades instead of playing a new transition", () => {
+  const requests = [];
+  context.Image = class { constructor() { requests.push(this); } };
+  const card = Object.create(Card.prototype);
+  card._config = { entity: "camera.test" };
+  card._loadGeneration = 0;
+  card._displayedPhotoIds = ["p1"];
+  const attrs = { frame_id: 2, hidden_revision: 0 };
+  card._hass = { states: { "camera.test": { attributes: attrs } } };
+  const swaps = [];
+  card._performSwap = (...args) => swaps.push(args[4]);
+  card._startVideo = () => {};
+  card._refreshPhotoControls = () => {};
+  const load = (frameId, photoIds) => {
+    attrs.frame_id = frameId;
+    card._loadAndSwap(`/f${frameId}.jpg`, "cover", false, null, {
+      entityId: "camera.test", frameId, hiddenRevision: 0, photoIds,
+    });
+    requests.at(-1).onload();
+  };
+  load(2, ["p1"]);
+  load(3, ["p2"]);
+  load(4, ["p2", "p3"]);
+  assert.equal(JSON.stringify(swaps), "[true,false,false]");
+});
+
+function videoCardFixture(config = {}) {
+  const requests = [];
+  const elements = new Map();
+  const makeElement = () => {
+    const classes = new Set();
+    return {
+      src: "",
+      classes,
+      classList: {
+        add: (...names) => names.forEach(name => classes.add(name)),
+        remove: (...names) => names.forEach(name => classes.delete(name)),
+        toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
+      },
+      removeAttribute(name) { if (name === "src") this.src = ""; },
+      replaceChildren() {},
+      appendChild(element) { elements.set(element.id, element); },
+      remove() { elements.delete(this.id); },
+    };
+  };
+  for (const id of ["a", "b", "blur-a", "blur-b", "captions", "stage"]) {
+    elements.set(id, makeElement());
+  }
+  const video = Object.assign(makeElement(), {
+    paused: true,
+    plays: 0,
+    playResults: [],
+    getAttribute(name) { return name === "src" ? this.src || null : null; },
+    play() {
+      this.plays += 1;
+      const result = this.playResults.shift();
+      if (result) return result;
+      this.paused = false;
+      return Promise.resolve();
+    },
+    pause() { this.paused = true; },
+    load() {},
+  });
+  elements.set("video", video);
+  const icon = { icon: "", setAttribute(name, value) { this[name] = value; } };
+  const sound = Object.assign(makeElement(), {
+    hidden: true,
+    attributes: {},
+    setAttribute(name, value) { this.attributes[name] = value; },
+    querySelector: () => icon,
+    icon,
+  });
+  elements.set("sound", sound);
+  context.document = { createElement: makeElement };
+  context.Image = class { constructor() { requests.push(this); } };
+  const card = Object.create(Card.prototype);
+  card._config = { entity: "camera.test", fit: "auto", transition: "none", duration: 0, videos: true, video_audio: "off", ...config };
+  card.shadowRoot = { getElementById: id => elements.get(id) };
+  card._loadGeneration = 0;
+  card._showing = "a";
+  card._holdSwapsUntil = 0;
+  card._displayedPhotoIds = [];
+  const attributes = {
+    entry_id: "test",
+    frame_id: 1,
+    hidden_revision: 0,
+    fill_mode: "blur",
+    displayed_photo_ids: ["clip"],
+    entity_picture: "/camera.jpg?frame=1",
+    media_kind: "video",
+    video_url: "/api/album_slideshow/video/test/clip?authSig=x",
+  };
+  card._hass = { states: { "camera.test": { attributes } } };
+  const show = frameId => {
+    attributes.frame_id = frameId;
+    attributes.entity_picture = `/camera.jpg?frame=${frameId}`;
+    card._maybeSwap();
+    requests.at(-1).onload();
+  };
+  return { card, attributes, video, sound, show };
+}
+
+test("a video slide plays over its poster once the poster has loaded", () => {
+  const { attributes, video, show } = videoCardFixture();
+  show(1);
+  assert.equal(video.src, attributes.video_url);
+  assert.equal(video.muted, true);
+  assert.equal(video.loop, true);
+  assert.equal(video.plays, 1);
+  assert.ok(video.classes.has("fit-contain"));
+  // Revealed only once frames are actually playing, so a slow or failing
+  // clip leaves the poster visible.
+  assert.ok(!video.classes.has("show"));
+  video.onplaying();
+  assert.ok(video.classes.has("show"));
+});
+
+test("the next photo stops the clip and drops its source", () => {
+  const { attributes, video, show } = videoCardFixture();
+  show(1);
+  video.onplaying();
+  Object.assign(attributes, { media_kind: "image", video_url: null, displayed_photo_ids: ["photo"] });
+  show(2);
+  assert.equal(video.src, "");
+  assert.equal(video.paused, true);
+  assert.ok(!video.classes.has("show"));
+});
+
+test("a stale clip cannot reveal itself after the slide changed", () => {
+  const { card, video, show } = videoCardFixture();
+  show(1);
+  const stalePlaying = video.onplaying;
+  card._loadGeneration += 1;
+  stalePlaying();
+  assert.ok(!video.classes.has("show"));
+});
+
+test("videos follow the slideshow pause switch", () => {
+  const { attributes, card, video, show } = videoCardFixture();
+  attributes.paused = true;
+  show(1);
+  assert.equal(video.plays, 0);
+  video.onloadeddata();
+  assert.ok(video.classes.has("show"));
+  attributes.paused = false;
+  card._maybeSwap();
+  assert.equal(video.plays, 1);
+  // Unrelated state updates don't re-trigger playback.
+  card._maybeSwap();
+  assert.equal(video.plays, 1);
+  attributes.paused = true;
+  card._maybeSwap();
+  assert.equal(video.paused, true);
+});
+
+test("cards with videos turned off show only the poster", () => {
+  const { video, show } = videoCardFixture({ videos: false });
+  show(1);
+  assert.equal(video.src, "");
+  assert.equal(video.plays, 0);
+});
+
+test("the visual editor round-trips the video setting", () => {
+  context.CustomEvent = class {
+    constructor(type, options) { this.type = type; this.detail = options.detail; }
+  };
+  const Editor = vm.runInContext("createAlbumSlideshowCardEditorClass(class { attachShadow() {} })", context);
+  const editor = new Editor();
+  editor.setConfig({ entity: "camera.test", videos: false });
+  const appearance = editor._schema().find(section => section.title === "Appearance");
+  assert.ok(appearance.schema.find(field => field.name === "videos"));
+  assert.equal(editor._data().videos, false);
+  let saved;
+  editor.dispatchEvent = event => { saved = event.detail.config; };
+  editor._valueChanged({ stopPropagation() {}, detail: { value: editor._data() } });
+  assert.equal(saved.videos, false);
+  editor._valueChanged({ stopPropagation() {}, detail: { value: { ...editor._data(), videos: true } } });
+  assert.equal(saved.videos, undefined);
+});
+
+test("re-rendering the same clip lets it play on", () => {
+  const { attributes, video, show } = videoCardFixture();
+  show(1);
+  video.onplaying();
+  // A metadata refresh re-renders the slide; the server keeps the URL.
+  show(2);
+  assert.equal(video.src, attributes.video_url);
+  assert.equal(video.plays, 1);
+  assert.ok(video.classes.has("show"));
+});
+
+test("a re-render before the clip starts still reveals it", () => {
+  const { video, show } = videoCardFixture();
+  show(1);
+  show(2);
+  video.onplaying();
+  assert.ok(video.classes.has("show"));
+});
+
+test("captions can show the file name, path, and video version", () => {
+  const card = Object.create(Card.prototype);
+  card._hass = { locale: { language: "en" } };
+  const lines = card._captionLines(
+    { filename: "IMG_1.MOV", path: "/library/2024/IMG_1.MOV", video_version: "transcoded", video_bitrate_mbps: 3.14 },
+    { show: ["filename", "path", "video_version"] },
+  );
+  assert.equal(JSON.stringify(lines), '["IMG_1.MOV","/library/2024/IMG_1.MOV","Transcoded video · 3.1 Mbps"]');
+  // Photos have no video version, and missing values leave no empty line.
+  assert.equal(card._captionLines({ filename: " " }, { show: ["filename", "path", "video_version"] }).length, 0);
+  assert.equal(card._videoVersionCaption({ video_version: "original" }), "Original video");
+  assert.equal(card._videoVersionCaption({ video_bitrate_mbps: 12 }), "Video · 12 Mbps");
+});
+
+test("path captions read the separate current_path attribute", () => {
+  const card = Object.create(Card.prototype);
+  const single = card._buildCaptionFrames({ caption_frames: [{ filename: "a.jpg" }], current_path: "/lib/a.jpg" });
+  assert.equal(single[0].path, "/lib/a.jpg");
+  const pair = card._buildCaptionFrames({
+    caption_frames: [{ filename: "a.jpg" }, { filename: "b.jpg" }],
+    current_path: ["/lib/a.jpg", null],
+  });
+  assert.equal(pair[0].path, "/lib/a.jpg");
+  assert.equal("path" in pair[1], false);
+  // Older integrations without the attribute leave frames untouched.
+  const frames = [{ filename: "a.jpg" }];
+  assert.equal(card._buildCaptionFrames({ caption_frames: frames })[0], frames[0]);
+});
+
+test("a Live Photo's motion plays once, then fades back to the still", () => {
+  const { attributes, video, show } = videoCardFixture();
+  attributes.media_kind = "live_photo";
+  show(1);
+  assert.equal(video.src, attributes.video_url);
+  assert.equal(video.loop, false);
+  video.onplaying();
+  assert.ok(video.classes.has("show"));
+  video.onended();
+  assert.ok(!video.classes.has("show"));
+});
+
+test("without the sound option videos stay muted and show no speaker button", () => {
+  const { video, sound, show } = videoCardFixture();
+  show(1);
+  assert.equal(video.muted, true);
+  assert.equal(sound.hidden, true);
+});
+
+test("video sound plays unmuted when the browser allows it", () => {
+  const { video, sound, show } = videoCardFixture({ video_audio: "on" });
+  show(1);
+  assert.equal(video.muted, false);
+  assert.equal(sound.hidden, false);
+  assert.equal(sound.icon.icon, "mdi:volume-high");
+});
+
+test("blocked sound falls back to muted playback and the button unmutes", async () => {
+  const { card, video, sound, show } = videoCardFixture({ video_audio: "on" });
+  const blocked = Object.assign(new Error("blocked"), { name: "NotAllowedError" });
+  video.playResults.push(Promise.reject(blocked));
+  show(1);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(video.muted, true);
+  assert.equal(video.plays, 2);
+  assert.equal(sound.icon.icon, "mdi:volume-off");
+  assert.equal(sound.attributes["aria-label"], "Unmute video");
+  card._toggleVideoSound();
+  assert.equal(video.muted, false);
+  assert.equal(sound.icon.icon, "mdi:volume-high");
+  // Muting by hand sticks for the following videos.
+  card._toggleVideoSound();
+  show(2);
+  assert.equal(card._wantsVideoSound(), false);
+});
+
+test("the video length caption reads like a clock", () => {
+  const card = Object.create(Card.prototype);
+  card._hass = { locale: { language: "en" } };
+  const lines = (frame) => card._captionLines(frame, { show: ["video_duration"] });
+  assert.equal(JSON.stringify(lines({ video_duration: 110.1 })), '["1:50"]');
+  assert.equal(JSON.stringify(lines({ video_duration: 3723 })), '["1:02:03"]');
+  assert.equal(lines({ video_duration: null }).length, 0);
+});
+
+test("muted mode starts silent and the speaker button turns sound on", () => {
+  const { card, attributes, video, sound, show } = videoCardFixture({ video_audio: "muted" });
+  show(1);
+  assert.equal(video.muted, true);
+  assert.equal(sound.hidden, false);
+  assert.equal(sound.icon.icon, "mdi:volume-off");
+  card._toggleVideoSound();
+  assert.equal(video.muted, false);
+  // The choice carries over to the next video until the page reloads.
+  attributes.video_url = "/api/album_slideshow/video/test/next?authSig=y";
+  attributes.displayed_photo_ids = ["next"];
+  show(2);
+  assert.equal(video.src, attributes.video_url);
+  assert.equal(video.muted, false);
+});
+
+test("video sound accepts the earlier true/false values", () => {
+  for (const [value, expected] of [[undefined, "off"], [false, "off"], [true, "on"], ["muted", "muted"]]) {
+    const card = Object.create(Card.prototype);
+    card.setConfig({ entity: "camera.test", video_audio: value });
+    assert.equal(card._config.video_audio, expected);
+  }
+  const card = Object.create(Card.prototype);
+  assert.throws(() => card.setConfig({ entity: "camera.test", video_audio: "loud" }), /unknown video_audio mode/);
+});
+
+test("the visual editor round-trips the video sound setting", () => {
+  context.CustomEvent = class {
+    constructor(type, options) { this.type = type; this.detail = options.detail; }
+  };
+  const Editor = vm.runInContext("createAlbumSlideshowCardEditorClass(class { attachShadow() {} })", context);
+  const editor = new Editor();
+  editor.setConfig({ entity: "camera.test", video_audio: true });
+  assert.equal(editor._data().video_audio, "on");
+  let saved;
+  editor.dispatchEvent = event => { saved = event.detail.config; };
+  editor._valueChanged({ stopPropagation() {}, detail: { value: { ...editor._data(), video_audio: "muted" } } });
+  assert.equal(saved.video_audio, "muted");
+  editor._valueChanged({ stopPropagation() {}, detail: { value: { ...editor._data(), video_audio: "off" } } });
+  assert.equal(saved.video_audio, undefined);
+});
+
+function viewerCardFixture() {
+  const intervals = new Map();
+  let nextInterval = 0;
+  const previous = { setInterval: context.setInterval, clearInterval: context.clearInterval, document: context.document };
+  context.setInterval = (callback, delay) => { intervals.set(++nextInterval, { callback, delay }); return nextInterval; };
+  context.clearInterval = id => intervals.delete(id);
+  const listeners = new Map();
+  context.document = {
+    visibilityState: "visible",
+    addEventListener: (type, listener) => listeners.set(type, listener),
+    removeEventListener: (type, listener) => { if (listeners.get(type) === listener) listeners.delete(type); },
+  };
+  const sent = [];
+  const card = Object.create(Card.prototype);
+  card._config = { entity: "camera.test" };
+  card._rendered = true;
+  card._maybeSwap = () => {};
+  card._setupPhotoControlsReveal = () => {};
+  card._captionResizeObserver = { observe() {}, disconnect() {} };
+  card._hass = {
+    states: { "camera.test": { attributes: { entry_id: "album", pause_when_unwatched: true } } },
+    callWS: message => { sent.push(message); return Promise.resolve(); },
+  };
+  const restore = () => Object.assign(context, previous);
+  const setVisibility = state => { context.document.visibilityState = state; listeners.get("visibilitychange")?.(); };
+  return { card, intervals, listeners, sent, restore, setVisibility };
+}
+
+test("a visible card checks in right away and then every 20 seconds", () => {
+  const { card, intervals, sent, restore } = viewerCardFixture();
+  try {
+    card.isConnected = true;
+    card.connectedCallback();
+    assert.deepEqual(JSON.parse(JSON.stringify(sent)), [{ type: "album_slideshow/viewer_heartbeat", entry_id: "album" }]);
+    assert.equal(intervals.size, 1);
+    const [{ callback, delay }] = intervals.values();
+    assert.equal(delay, 20000);
+    callback();
+    assert.equal(sent.length, 2);
+    // Ordinary hass updates do not add extra check-ins or timers.
+    card.hass = card._hass;
+    assert.equal(sent.length, 2);
+    assert.equal(intervals.size, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("hidden pages and removed cards stop checking in; returning resumes at once", () => {
+  const { card, intervals, listeners, sent, restore, setVisibility } = viewerCardFixture();
+  try {
+    card.isConnected = true;
+    card.connectedCallback();
+    setVisibility("hidden");
+    assert.equal(intervals.size, 0);
+    assert.equal(sent.length, 1);
+    setVisibility("visible");
+    assert.equal(sent.length, 2);
+    assert.equal(intervals.size, 1);
+    card._controlsReveal = { dispose() {} };
+    card.isConnected = false;
+    card.disconnectedCallback();
+    assert.equal(intervals.size, 0);
+    assert.equal(listeners.size, 0);
+    assert.equal(sent.length, 2);
+  } finally {
+    restore();
+  }
+});
+
+test("check-ins wait for the camera's entry and follow a change of camera", () => {
+  const { card, intervals, sent, restore } = viewerCardFixture();
+  try {
+    card.isConnected = true;
+    const attrs = card._hass.states["camera.test"].attributes;
+    delete attrs.entry_id;
+    card.connectedCallback();
+    assert.equal(sent.length, 0);
+    assert.equal(intervals.size, 0);
+    attrs.entry_id = "album";
+    card.hass = card._hass;
+    assert.equal(sent.length, 1);
+    card._hass.states["camera.other"] = { attributes: { entry_id: "second", pause_when_unwatched: true } };
+    card._config = { entity: "camera.other" };
+    card.hass = card._hass;
+    assert.equal(sent.at(-1).entry_id, "second");
+    assert.equal(intervals.size, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("cards only check in while Pause when not viewed is on", () => {
+  const { card, intervals, sent, restore } = viewerCardFixture();
+  try {
+    card.isConnected = true;
+    const attrs = card._hass.states["camera.test"].attributes;
+    attrs.pause_when_unwatched = false;
+    card.connectedCallback();
+    card.hass = card._hass;
+    assert.equal(sent.length, 0);
+    assert.equal(intervals.size, 0);
+    attrs.pause_when_unwatched = true;
+    card.hass = card._hass;
+    assert.equal(sent.length, 1);
+    assert.equal(intervals.size, 1);
+    attrs.pause_when_unwatched = false;
+    card.hass = card._hass;
+    assert.equal(intervals.size, 0);
+    assert.equal(sent.length, 1);
+  } finally {
+    restore();
+  }
+});
+
+test("a failed check-in is swallowed and retried on the next beat", async () => {
+  const { card, intervals, restore } = viewerCardFixture();
+  try {
+    let attempts = 0;
+    card._hass.callWS = () => { attempts += 1; return Promise.reject(new Error("unknown_command")); };
+    card.isConnected = true;
+    card.connectedCallback();
+    await new Promise(resolve => setImmediate(resolve));
+    [...intervals.values()][0].callback();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(attempts, 2);
+  } finally {
+    restore();
+  }
+});
+
+test("the editor offers Pause when not viewed beside Pause and drives its switch", () => {
+  const Editor = vm.runInContext("createAlbumSlideshowCardEditorClass(class { attachShadow() {} })", context);
+  const editor = new Editor();
+  editor._siblings = { paused: "switch.pause", pause_when_unwatched: "switch.pause_when_not_viewed" };
+  editor._hass = { states: {
+    "switch.pause": { state: "off", attributes: {} },
+    "switch.pause_when_not_viewed": { state: "on", attributes: {} },
+  } };
+  const names = editor._liveSchema().map(field => field.name);
+  assert.equal(JSON.stringify(names.slice(0, 2)), JSON.stringify(["live_paused", "live_pause_when_unwatched"]));
+  assert.equal(editor._liveDataFromStates().live_pause_when_unwatched, true);
+  editor._liveData = editor._liveDataFromStates();
+  const calls = [];
+  editor._hass.callService = (...args) => calls.push(args);
+  editor.dispatchEvent = () => { throw new Error("Live setting leaked into card YAML"); };
+  editor._valueChanged({ stopPropagation() {}, detail: { value: { ...editor._liveData, live_pause_when_unwatched: false } } });
+  assert.equal(JSON.stringify(calls), JSON.stringify([
+    ["switch", "turn_off", { entity_id: "switch.pause_when_not_viewed" }],
+  ]));
+});
+
+test("the editor offers Pair partner beside Orientation mismatch mode and drives its select", async () => {
+  const Editor = vm.runInContext("createAlbumSlideshowCardEditorClass(class { attachShadow() {} })", context);
+  const editor = new Editor();
+  editor._config = { entity: "camera.album" };
+  editor._hass = {
+    entities: { "camera.album": { device_id: "device" } },
+    callWS: async () => [
+      { device_id: "device", unique_id: "entry_portrait_mode", entity_id: "select.orientation" },
+      { device_id: "device", unique_id: "entry_pair_partner", entity_id: "select.partner" },
+    ],
+    states: {
+      "select.orientation": { state: "pair", attributes: { options: ["pair", "single", "avoid"] } },
+      "select.partner": { state: "same_day_other_years", attributes: { options: ["default", "same_day_other_years"] } },
+    },
+  };
+  await editor._loadSiblings();
+  assert.equal(editor._siblings.pair_partner, "select.partner");
+  const fields = editor._liveSchema();
+  const names = fields.map(field => field.name);
+  assert.equal(names[names.indexOf("live_portrait_mode") + 1], "live_pair_partner");
+  assert.equal(
+    JSON.stringify(fields.find(field => field.name === "live_pair_partner").selector.select.options),
+    JSON.stringify([
+      { value: "default", label: "Default" },
+      { value: "same_day_other_years", label: "Same Day Other Years" },
+    ]),
+  );
+  assert.equal(editor._liveDataFromStates().live_pair_partner, "same_day_other_years");
+  editor._liveData = editor._liveDataFromStates();
+  const calls = [];
+  editor._hass.callService = (...args) => calls.push(args);
+  editor.dispatchEvent = () => { throw new Error("Live setting leaked into card YAML"); };
+  editor._valueChanged({ stopPropagation() {}, detail: { value: { ...editor._liveData, live_pair_partner: "default" } } });
+  assert.equal(JSON.stringify(calls), JSON.stringify([
+    ["select", "select_option", { entity_id: "select.partner", option: "default" }],
+  ]));
+});
+
+test("the editor offers Blur brightness while the camera blurs and drives its number", async () => {
+  const Editor = vm.runInContext("createAlbumSlideshowCardEditorClass(class { attachShadow() {} })", context);
+  const editor = new Editor();
+  editor._config = { entity: "camera.album" };
+  editor._hass = {
+    entities: { "camera.album": { device_id: "device" } },
+    callWS: async () => [
+      { device_id: "device", unique_id: "entry_blur_brightness", entity_id: "number.blur" },
+    ],
+    states: {
+      "camera.album": { state: "idle", attributes: { fill_mode: "blur" } },
+      "number.blur": { state: "60", attributes: { min: 0, max: 100, step: 5 } },
+    },
+  };
+  await editor._loadSiblings();
+  assert.equal(editor._siblings.blur_brightness, "number.blur");
+  assert.ok(editor._liveSchema().some(field => field.name === "live_blur_brightness"));
+  assert.equal(editor._liveDataFromStates().live_blur_brightness, 60);
+  editor._liveData = editor._liveDataFromStates();
+  const calls = [];
+  editor._hass.callService = (...args) => calls.push(args);
+  editor.dispatchEvent = () => { throw new Error("Live setting leaked into card YAML"); };
+  editor._valueChanged({ stopPropagation() {}, detail: { value: { ...editor._liveData, live_blur_brightness: 40 } } });
+  assert.equal(JSON.stringify(calls), JSON.stringify([
+    ["number", "set_value", { entity_id: "number.blur", value: 40 }],
+  ]));
+  editor._hass.states["camera.album"].attributes.fill_mode = "cover";
+  assert.ok(!editor._liveSchema().some(field => field.name === "live_blur_brightness"));
+});
+
+test("the blurred backdrop follows the camera's blur brightness", () => {
+  const elements = new Map();
+  const makeElement = () => ({
+    src: "",
+    classList: { add() {}, remove() {} },
+    removeAttribute(name) { if (name === "src") this.src = ""; },
+    replaceChildren() {},
+    appendChild(element) { elements.set(element.id, element); },
+    remove() { elements.delete(this.id); },
+  });
+  for (const id of ["a", "b", "blur-a", "blur-b", "captions", "stage"]) {
+    elements.set(id, makeElement());
+  }
+  context.document = { createElement: makeElement };
+  context.Image = class {};
+  const properties = {};
+  const card = Object.create(Card.prototype);
+  card.style = { setProperty: (name, value) => { properties[name] = value; } };
+  card._config = { entity: "camera.test", fit: "auto", transition: "none" };
+  card.shadowRoot = { getElementById: id => elements.get(id) };
+  card._hiddenRevision = 0;
+  card._loadGeneration = 0;
+  card._lastFrameId = 40;
+  card._lastEntityPicture = "/camera.jpg?frame=40";
+  card._displayedPhotoIds = ["on-screen"];
+  card._showing = "a";
+  card._holdSwapsUntil = 0;
+  card._hass = { states: { "camera.test": { attributes: {
+    frame_id: 40, hidden_revision: 0, displayed_photo_ids: ["on-screen"],
+    entity_picture: "/camera.jpg?frame=40", fill_mode: "blur", blur_brightness: 60,
+  } } } };
+  card._maybeSwap();
+  assert.equal(properties["--album-slideshow-blur-brightness"], "0.6");
+});
+
+test("the video sound button takes a corner without a caption or the toolbar", () => {
+  const corner = vm.runInContext("soundButtonCorner", context);
+  assert.equal(corner(["top-left", "top-right", "bottom-right"], "top-right"), "bottom-left");
+  assert.equal(corner(["top-left", "bottom-left"], "top-right"), "bottom-right");
+  assert.equal(corner(["bottom-left"], null), "top-left");
+  assert.equal(corner(["top-left", "top-right", "bottom-left", "bottom-right"], null), "top-left");
+});
+
+function registrationFixture() {
+  const timers = [];
+  const registry = () => {
+    const defined = new Map();
+    return {
+      get: name => defined.get(name),
+      define(name, constructor) {
+        if (defined.has(name)) throw new Error(`${name} is already defined`);
+        defined.set(name, constructor);
+      },
+    };
+  };
+  const win = new EventTarget();
+  const doc = new EventTarget();
+  const warnings = [];
+  const swap = () => {
+    win.customElements = registry();
+    win.HTMLElement = class {};
+  };
+  swap();
+  const saved = ["window", "document", "setTimeout", "requestAnimationFrame", "console"]
+    .map(name => [name, context[name]]);
+  Object.assign(context, {
+    window: win,
+    document: doc,
+    setTimeout: (callback, delay) => timers.push({ callback, delay }),
+    requestAnimationFrame: undefined,
+    console: { ...console, warn: (...args) => warnings.push(args.join(" ")) },
+  });
+  const runUntil = limit => {
+    for (const timer of timers.filter(entry => !entry.done && entry.delay <= limit)) {
+      timer.done = true;
+      timer.callback();
+    }
+  };
+  vm.runInContext("defineAlbumSlideshowCards(); scheduleAlbumSlideshowRegistration();", context);
+  return { win, doc, warnings, swap, runUntil, restore: () => Object.assign(context, Object.fromEntries(saved)) };
+}
+
+test("the card registers again when a slow page swaps the element registry late", () => {
+  const fixture = registrationFixture();
+  try {
+    fixture.runUntil(2000);
+    fixture.swap();
+    assert.equal(fixture.win.customElements.get("album-slideshow-card"), undefined);
+    fixture.runUntil(4000);
+    const CardClass = fixture.win.customElements.get("album-slideshow-card");
+    assert.equal(Object.getPrototypeOf(CardClass), fixture.win.HTMLElement);
+    assert.ok(fixture.win.customElements.get("album-slideshow-card-editor"));
+    fixture.runUntil(60000);
+    assert.deepEqual(fixture.warnings, []);
+
+    fixture.swap();
+    fixture.win.dispatchEvent(new Event("location-changed"));
+    assert.ok(fixture.win.customElements.get("album-slideshow-card"));
+    fixture.swap();
+    fixture.doc.dispatchEvent(new Event("visibilitychange"));
+    assert.ok(fixture.win.customElements.get("album-slideshow-card"));
+  } finally {
+    fixture.restore();
+  }
+});
+
+test("a card that still can't register after a minute logs one warning", () => {
+  const fixture = registrationFixture();
+  try {
+    fixture.win.customElements = { get: () => undefined, define() { throw new Error("rejected"); } };
+    fixture.runUntil(60000);
+    fixture.win.dispatchEvent(new Event("location-changed"));
+    assert.equal(fixture.warnings.length, 1);
+  } finally {
+    fixture.restore();
+  }
 });

@@ -3,24 +3,25 @@
 [Overview](../README.md) | [Card Guide](card-guide.md) | [Reference](reference.md)
 
 Pick the provider that matches where your photos live. All providers show still
-images, not videos. Install the integration first using the
+images; only Immich can also [play videos](#immich-videos). Install the
+integration first using the
 [installation instructions](../README.md#installation).
 
 ## Choose a Provider
 
-| Provider | Best for | Date filter / ordering | Location | Description caption |
-|----------|----------|:---:|:---:|:---:|
-| [Google Photos](#google-photos) | A shared album link | Yes | Separate opt-in | Optional enrichment |
-| [Immich](#immich) | An Immich server (album, person, favorites, all, search) | Yes | Yes | Yes |
-| [PhotoPrism](#photoprism) | A PhotoPrism server (album, person, favorites, all, search) | Yes | Yes | Yes |
-| [iCloud](#icloud-shared-album) | An iCloud Shared Album public link | Yes | No | Yes |
-| [Synology](#synology-photos) | A Synology Photos library (favorites, albums, people, places, tags, subjects) | Yes | Yes | Yes |
-| [UGREEN](#ugreen-nas-ugos-photos) | A UGREEN NAS running UGOS Photos (experimental) | Yes | Yes | No |
-| [Nextcloud (folder)](#authenticated-webdav-folder) | Any folder in your Nextcloud files (WebDAV, app password) | Yes | Yes | Yes |
-| [Nextcloud (public link)](#public-album-link) | A public Nextcloud Photos album share link (no login) | Yes | Yes | Yes |
-| [Ente Photos](#ente-photos) | A public Ente album link (no login, end-to-end encrypted) | Yes | Yes | Yes |
-| [Local Folder](#local-folder-or-nas) | Files on the HA host / NAS | Yes | Yes | Yes |
-| [Media Source](#media-source) | Any HA media source with no API (local media, Jellyfin, ...) | No | No | No |
+| Provider | Best for | Date filter / ordering | Location | Description caption | Videos |
+|----------|----------|:---:|:---:|:---:|:---:|
+| [Google Photos](#google-photos) | One or more shared album links | Yes | Separate opt-in | Optional enrichment | No |
+| [Immich](#immich) | An Immich server (album, person, favorites, all, search) | Yes | Yes | Yes | [Optional](#immich-videos) |
+| [PhotoPrism](#photoprism) | A PhotoPrism server (album, person, favorites, all, search) | Yes | Yes | Yes | No |
+| [iCloud](#icloud-shared-album) | An iCloud Shared Album public link | Yes | No | Yes | No |
+| [Synology](#synology-photos) | A Synology Photos library (favorites, albums, people, places, tags, subjects) | Yes | Yes | Yes | No |
+| [UGREEN](#ugreen-nas-ugos-photos) | A UGREEN NAS running UGOS Photos (experimental) | Yes | Yes | No | No |
+| [Nextcloud (folder)](#authenticated-webdav-folder) | Any folder in your Nextcloud files (WebDAV, app password) | Yes | Yes | Yes | No |
+| [Nextcloud (public link)](#public-album-link) | A public Nextcloud Photos album share link (no login) | Yes | Yes | Yes | No |
+| [Ente Photos](#ente-photos) | A public Ente album link (no login, end-to-end encrypted) | Yes | Yes | Yes | No |
+| [Local Folder](#local-folder-or-nas) | Files on the HA host / NAS | Yes | Yes | Yes | No |
+| [Media Source](#media-source) | Any HA media source with no API (local media, Jellyfin, ...) | No | No | No | No |
 
 > Media Source and Google's resized display images do not provide EXIF for
 > this integration to read. Google descriptions and camera fields can be
@@ -34,15 +35,37 @@ images, not videos. Install the integration first using the
 ## Google Photos
 
 1. Open a shared Google Photos album.
-2. Copy the shared link such as `https://photos.app.goo.gl/...`.
+2. Copy the shared link such as `https://photos.app.goo.gl/...`. The longer
+   `https://photos.google.com/share/...` link from your browser's address bar
+   works too.
 3. Add the integration.
 4. Paste the link.
+
+### Combining Several Albums
+
+One slideshow can show photos from several shared albums. When adding the
+integration, paste the first shared album link, then use **Add Shared album
+link** for each extra album. To change the albums of an existing slideshow, open
+**Configure > Shared albums** and add or remove links. The slideshow keeps its
+entities, settings and hidden photos.
+
+Photos from all albums are combined into one pool before ordering, date
+filters and portrait pairing are applied. A photo that is in more than one of
+the albums is shown once; it's recognized by when it was taken and its size,
+since Google gives each album's copy its own ID. With **Album order**, photos
+follow the order of the links, album by album. Photo metadata is requested
+from the album each photo came from.
+
+If one album cannot be loaded during a refresh, its photos from the last
+successful refresh are kept and the other albums update normally; the
+slideshow only falls back to its saved copy when none of the albums load. With
+several albums, the album title sensor shows the slideshow's name.
 
 ### Experimental Photo Metadata
 
 Google Photos metadata enrichment is on by default, including existing entries
 without a saved preference. A previously saved off setting stays off. Use
-**Configure > Fetch photo metadata (experimental)** to turn it on or off per album.
+**Configure > Photo metadata and privacy > Fetch photo metadata (experimental)** to turn it on or off per slideshow.
 The slideshow loads as usual while a separate worker reads photo descriptions,
 camera make/model, focal length, aperture, ISO, and exposure time from the
 public album. Descriptions use the existing caption option on the card.
@@ -58,13 +81,13 @@ automatically reread in this experimental build.
 The fields are camera attributes, with each paired photo's values also in
 `caption_frames`. See the [attribute reference](reference.md#camera-attributes).
 Disabling the option stops camera/description enrichment; the separate GPS
-option is independent. A HACS reinstall or
-update can replace a locally installed test build.
+option is independent. A reinstall or update from the Marketplace or HACS
+can replace a locally installed test build.
 
 ### Google Location and Privacy
 
 In **Settings > Devices & services > Album Slideshow**, choose the Google
-album's **Configure** button. Location has two independent consent controls:
+album's **Configure** button, then **Photo metadata and privacy**. Location has two independent consent controls:
 
 | Setting | Default | Effect |
 |---------|---------|--------|
@@ -105,6 +128,7 @@ Google Photos. No additional per-photo sensors are created.
 - Internet connection required
 - Relies on Google's public web endpoints; if Google changes them, the integration falls back to a 300-photo limit until the scraper is updated
 - The last successful album fetch is cached to disk; if a refresh fails or returns no photos, the slideshow keeps running with the cached list
+- At startup the slideshow begins with the cached list and loads the albums in the background, so large albums don't hold up Home Assistant's startup
 
 ## Immich
 
@@ -120,6 +144,7 @@ Immich server, prefer this over the Media Source route.
 2. Add the integration and choose **Immich (direct API, full metadata)**.
 3. Enter your Immich URL (e.g. `http://192.168.1.10:2283`) and the API key.
 4. Give it a name, tick what you want to show, and choose the image quality.
+   Turn on **Include videos** to [play videos](#immich-videos) too.
 
 ### Choosing What to Show
 
@@ -141,7 +166,8 @@ everything empty to show your whole library (all photos).**
 **Advanced:** you can also add an Immich search filter (JSON) to fold its results
 into the same slideshow. It is passed to
 Immich's [`search/metadata`](https://api.immich.app/endpoints/search/searchAssets)
-endpoint (with `type` forced to images). Examples:
+endpoint (with `type` forced to images, unless videos are included; then a
+`"type": "VIDEO"` or `"type": "IMAGE"` in your filter is respected). Examples:
 
 ```json
 { "city": "Paris", "isFavorite": true }
@@ -158,6 +184,15 @@ filter, name, or image quality. The reverse-geocoding privacy toggle and the
 home-country option remain available. Saving reloads that slideshow without
 changing its entry ID, entities, runtime settings, or hidden-photo list.
 
+**Use OpenStreetMap place names instead of Immich's** (off by default) shows
+OpenStreetMap's place name for every photo with GPS. Immich names a place
+after the nearest town in its own list, which near a town line can be the
+neighbouring town; OpenStreetMap follows town boundaries. It needs the
+reverse-geocoding toggle on, and the first pass looks up about one place a
+second (photos taken close together share a lookup). A photo OpenStreetMap
+can't name keeps Immich's name. Turning it off again re-reads your photos'
+details from Immich so its names come back.
+
 Saved albums and people that cannot currently be listed remain selected and
 are marked **unavailable**. They are not silently removed. Deselecting all
 sources and clearing the filter deliberately selects the entire library.
@@ -169,16 +204,47 @@ If the stored connection fails, the flow first asks for a working URL and key.
 - **Full size** - the large rendered version.
 - **Original** - the untouched original file (largest, slowest).
 
+<a id="immich-videos"></a>
+### Videos
+
+Videos are off by default. Turn on **Include videos** when adding the source
+or later under **Configure**.
+
+- The [Album Slideshow card](card-guide.md) plays each video over a still
+  poster frame. Anything else that shows the camera (the more-info
+  dialog, picture cards, casting) shows only the poster.
+- A video slide stays up for the length of the clip. Clips shorter than 5
+  seconds loop until 5 seconds have passed. Longer clips are cut off at the
+  **Max video length** setting (default 60 seconds), which is created only
+  for Immich slideshows.
+- Videos are never paired with another photo.
+- Home Assistant streams the video from Immich's playback endpoint, so the
+  API key stays on the server. Immich serves its transcoded version when its
+  video transcoding settings require one, which is what lets iPhone HEVC
+  clips play in most browsers.
+  Each screen streams through Home Assistant, so expect more network traffic
+  than photos.
+- If a clip can't load, or the browser blocks autoplay, the poster stays up
+  and the slideshow carries on.
+- Videos play muted unless the card's `video_audio` option turns sound on;
+  see the [Card Guide](card-guide.md#full-options).
+
+**Live Photos.** Turn on **Play Live Photo motion** (also off by default) to
+play an iPhone Live Photo's motion clip over its still. A Live Photo stays a
+photo: it uses the normal slide interval and can be paired. On its own, its
+motion plays once and then fades back to the still; when paired, only the
+stills show. Live Photo motion clips are never shown as separate videos.
+
 ### Notes
 
 - The API key is sent **only as a server-side request header**, so it never
   appears in the camera's `current_url` attribute or reaches the browser. Home
-  Assistant fetches and re-serves the images; your Immich server is never
-  exposed to the dashboard client.
+  Assistant fetches and re-serves the images (and streams videos); your Immich
+  server is never exposed to the dashboard client.
 - Capture dates come from the asset list up front, so date filters and date
-  ordering work immediately. Location and description are filled in by a
-  background pass, so they appear
-  shortly after the first load, the same way local-folder EXIF does.
+  ordering work immediately. Location, description and faces are fetched for
+  each photo just before it is shown, and a background pass fills in the
+  rest of the library over time.
 
 ### Face-aware Cropping
 
@@ -229,9 +295,10 @@ marker but do not gain face recognition.
 ### Immich Limits
 
 - Requires an Immich server reachable from Home Assistant and an API key
-- Videos are skipped
+- Up to 50,000 photos per selection; if there are more, the rest are left out and a warning is logged
+- Videos are skipped unless **Include videos** is on, and they play only in the Album Slideshow card
 - Home Assistant fetches and re-serves images, so the Immich server does not need to be reachable from the dashboard client (and the API key never leaves the server)
-- Location and description are read per photo in the background, so they appear shortly after the first load
+- Location, description and faces are read per photo: just before it is shown, and for the rest of the library by a background pass
 
 ## PhotoPrism
 
@@ -321,8 +388,11 @@ way anyone with the link can view it on the web.
   Photos).
 - Contributors can keep adding photos to the album; new ones show up on the next
   refresh.
-- The image URLs Apple hands out are signed and expire after about a day, so the
-  integration re-fetches them on every album refresh.
+- The image links Apple hands out are signed and expire: after about 15 minutes
+  for newer `photos.icloud.com/shared/album/...` albums, and a few hours for
+  `www.icloud.com/sharedalbum/...` albums. When a link expires, the integration
+  gets new links for the album right away, and photos it has already downloaded
+  are reused instead of downloaded again.
 - Image downloads marked `application/octet-stream` are accepted only from
   `icloud-content.com` and its subdomains, checked after redirects. Download
   limits and image decoding checks still apply. HEIC/HEIF decoding depends on
@@ -347,7 +417,7 @@ backend or the image decoder.
 - Apple's HTTP 330 partition redirects are accepted from either the JSON body
   or response headers, limited to one redirect to an Apple shared-streams host.
 
-To test: HACS > Album Slideshow > three-dot menu > **Redownload** > **v1.10.0** (or newer),
+To test, update to v1.10.0 or newer if you haven't already,
 then restart Home Assistant and retry the entry. If it still fails, share the
 new `Error querying iCloud album` or `iCloud validation failed` message after
 checking it for personal information. No album share link is needed for this
@@ -359,25 +429,29 @@ The **Synology** provider connects straight to the **Photos** package on your
 Synology NAS for **full photo metadata** (capture date, GPS location and
 captions). Like the Immich and PhotoPrism providers, you can combine any mix of
 **favorites, albums (including albums shared with you), people, places, tags and
-subjects** into one slideshow, from either the **personal** ("My Photos") or
-**shared** ("Shared Space") library.
+subjects** from your **Personal** library ("My Photos") into one slideshow, or
+show everything in the **Shared Space**.
 
 1. Add the integration and choose **Synology Photos (direct API, full
    metadata)**.
-2. Enter your DSM address (e.g. `http://192.168.1.10:5000`, or your HTTPS /
-   QuickConnect URL) and an account username and password.
-3. Choose the **Personal** or **Shared** library.
+2. Enter your DSM address on your network (e.g. `http://192.168.1.10:5000` or
+   `https://192.168.1.10:5001`) and an account username and password.
+   QuickConnect addresses aren't supported: they find your NAS for a web
+   browser, not for apps like this integration.
+3. Choose the **Personal** library (your photos, plus albums other users shared
+   with you) or the **Shared Space** (all of its photos; it can't be narrowed
+   down to albums, people or tags).
 4. If the account has **two-factor authentication**, also enter a current
    6-digit code. This is only needed once - a trusted-device token is stored so
    later refreshes never prompt for a code again.
-5. Tick what you want to show (favorites, albums, people, places, tags,
-   subjects) - or leave everything unticked for **all photos** - then name it
-  and choose an image quality.
+5. For the Personal library, tick what you want to show (favorites, albums,
+   people, places, tags, subjects), or leave everything unticked for **all
+   photos**. Then name it and choose an image quality. For the Shared Space,
+   just name it and choose an image quality.
 
 > **Combining sources.** Synology has no "OR" across categories, so the
 > integration queries each ticked album/person/place/tag/subject separately and
-> merges the results (duplicates removed). Favorites and subjects are a Personal
-> library feature.
+> merges the results (duplicates removed).
 
 ### Image Quality
 

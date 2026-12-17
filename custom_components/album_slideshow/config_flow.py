@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 from typing import Any
+from urllib.parse import urlparse
 
 import voluptuous as vol
 from homeassistant import config_entries
@@ -15,11 +17,13 @@ from homeassistant.helpers import selector
 _ALL_PEOPLE = "__all_people__"
 _ALL_ALBUMS = "__all_albums__"
 
+from .google_albums import album_url_data, album_urls_from_data, parse_album_urls
 from .const import (
     DOMAIN,
     CONF_PROVIDER,
     CONF_ALBUM_NAME,
     CONF_ALBUM_URL,
+    CONF_ALBUM_URLS,
     CONF_GOOGLE_METADATA,
     DEFAULT_GOOGLE_METADATA,
     CONF_GOOGLE_LOCATION,
@@ -31,13 +35,19 @@ from .const import (
     CONF_REVERSE_GEOCODE,
     CONF_HIDE_HOME_COUNTRY,
     DEFAULT_HIDE_HOME_COUNTRY,
+    CONF_OSM_PLACE_NAMES,
+    DEFAULT_OSM_PLACE_NAMES,
     CONF_IMMICH_URL,
     CONF_IMMICH_API_KEY,
     CONF_IMMICH_SELECTION_TYPE,
     CONF_IMMICH_SELECTION_ID,
     CONF_IMMICH_IMAGE_SIZE,
+    CONF_IMMICH_INCLUDE_VIDEOS,
+    CONF_IMMICH_LIVE_PHOTOS,
     CONF_IMMICH_FILTER,
     DEFAULT_IMMICH_IMAGE_SIZE,
+    DEFAULT_IMMICH_INCLUDE_VIDEOS,
+    DEFAULT_IMMICH_LIVE_PHOTOS,
     IMMICH_IMAGE_SIZE_OPTIONS,
     IMMICH_SELECTION_COMPOSITE,
     CONF_PHOTOPRISM_URL,
@@ -145,6 +155,48 @@ def _normalize_local_path(hass, path: str) -> str:
 
 
 ALBUM_URL_RE = re.compile(r"^https?://photos\.app\.goo\.gl/[^/]+/?$")
+# A shared-album link inside a pasted word, with or without https://.
+_ALBUM_LINK_RE = re.compile(
+    r"(?:https?://)?(?:photos\.app\.goo\.gl/(?P<short>[A-Za-z0-9_-]+)"
+    r"|photos\.google\.com/(?:u/\d+/)?share/(?P<album>[A-Za-z0-9_-]+)\?key=(?P<key>[A-Za-z0-9_-]+))",
+    re.IGNORECASE,
+)
+
+def _album_urls_selector() -> Any:
+    """One text field per shared-album link, with an Add button for more."""
+    return selector.TextSelector(selector.TextSelectorConfig(multiple=True))
+
+
+def _album_link(word: str) -> str | None:
+    """The shared-album link in one pasted word, rebuilt cleanly."""
+    if ALBUM_URL_RE.match(word):
+        return word  # links that always passed are stored exactly as typed
+    m = _ALBUM_LINK_RE.search(word)
+    if m is None:
+        return None
+    if m["short"]:
+        return f"https://photos.app.goo.gl/{m['short']}"
+    return f"https://photos.google.com/share/{m['album']}?key={m['key']}"
+
+
+def _validate_album_urls(value: Any) -> tuple[list[str], str | None]:
+    """Parse the album-links field: (links, error key or None)."""
+    fields = [value] if isinstance(value, str) else value if isinstance(value, (list, tuple)) else []
+    urls: list[str] = []
+    for field in fields:
+        if not isinstance(field, str):
+            continue
+        # Copied links can carry invisible characters, such as direction marks.
+        words = parse_album_urls("".join(c for c in field if unicodedata.category(c) != "Cf"))
+        if not words:
+            continue
+        links = [_album_link(word) for word in words]
+        # Words around a link are fine; a field with no link, or another link, is not.
+        if not any(links) or any("/" in word and not link for word, link in zip(words, links)):
+            return [], "invalid_album_url"
+        urls.extend(link for link in links if link)
+    urls = parse_album_urls(urls)
+    return urls, None if urls else "invalid_album_url"
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -154,6 +206,17 @@ def _describe_error(err: BaseException) -> str:
     status = getattr(err, "status", None)
     detail = str(err) or type(err).__name__
     return f"HTTP {status}: {detail}" if status else f"{type(err).__name__}: {detail}"
+
+
+def _synology_address_error(url: str) -> str | None:
+    """Flag addresses that can never reach the DSM API, before trying to log in."""
+    host = urlparse(url if "://" in url else f"//{url}").hostname or ""
+    # The QuickConnect portal, or a bare QuickConnect ID, only works in a browser.
+    if host in ("quickconnect.to", "quickconnect.cn") or not ("." in url or ":" in url):
+        return "synology_quickconnect"
+    if not url.lower().startswith(("http://", "https://")):
+        return "synology_url_scheme"
+    return None
 
 
 def _redact_token(token: str | None) -> str:
@@ -279,6 +342,18 @@ def _immich_select_schema(
             default=_default(CONF_IMMICH_IMAGE_SIZE, DEFAULT_IMMICH_IMAGE_SIZE),
         )
     ] = vol.In(IMMICH_IMAGE_SIZE_OPTIONS)
+    fields[
+        vol.Optional(
+            CONF_IMMICH_INCLUDE_VIDEOS,
+            default=_default(CONF_IMMICH_INCLUDE_VIDEOS, DEFAULT_IMMICH_INCLUDE_VIDEOS),
+        )
+    ] = selector.BooleanSelector()
+    fields[
+        vol.Optional(
+            CONF_IMMICH_LIVE_PHOTOS,
+            default=_default(CONF_IMMICH_LIVE_PHOTOS, DEFAULT_IMMICH_LIVE_PHOTOS),
+        )
+    ] = selector.BooleanSelector()
     return vol.Schema(fields)
 
 
@@ -323,6 +398,8 @@ def _parse_immich_select(
         CONF_IMMICH_SELECTION_TYPE: IMMICH_SELECTION_COMPOSITE,
         CONF_IMMICH_SELECTION_ID: json.dumps(selection, sort_keys=True),
         CONF_IMMICH_IMAGE_SIZE: size,
+        CONF_IMMICH_INCLUDE_VIDEOS: bool(user_input.get(CONF_IMMICH_INCLUDE_VIDEOS)),
+        CONF_IMMICH_LIVE_PHOTOS: bool(user_input.get(CONF_IMMICH_LIVE_PHOTOS)),
         CONF_ALBUM_NAME: name,
         CONF_IMMICH_FILTER: raw_filter,
     }
@@ -468,19 +545,20 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            url = user_input[CONF_ALBUM_URL].strip()
+            urls, error = _validate_album_urls(user_input.get(CONF_ALBUM_URL))
             name = user_input[CONF_ALBUM_NAME].strip()
 
-            if not ALBUM_URL_RE.match(url):
-                errors[CONF_ALBUM_URL] = "invalid_album_url"
+            if error:
+                errors[CONF_ALBUM_URL] = error
             else:
-                await self.async_set_unique_id(f"{DOMAIN}:{PROVIDER_GOOGLE_SHARED}:{url}:{name}")
+                # The unique id keeps using the first link, exactly as before.
+                await self.async_set_unique_id(f"{DOMAIN}:{PROVIDER_GOOGLE_SHARED}:{urls[0]}:{name}")
                 self._abort_if_unique_id_configured()
                 return self.async_create_entry(
                     title=name,
                     data={
                         CONF_PROVIDER: PROVIDER_GOOGLE_SHARED,
-                        CONF_ALBUM_URL: url,
+                        **album_url_data(urls),
                         CONF_ALBUM_NAME: name,
                     },
                 )
@@ -488,7 +566,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         schema = vol.Schema(
             {
                 vol.Required(CONF_ALBUM_NAME): str,
-                vol.Required(CONF_ALBUM_URL): str,
+                # One empty field to start with; Add appends more.
+                vol.Required(CONF_ALBUM_URL, default=[""]): _album_urls_selector(),
             }
         )
         return self.async_show_form(step_id="google_shared", data_schema=schema, errors=errors)
@@ -917,22 +996,26 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
             from . import synology as syn_api
 
-            client = syn_api.SynologyClient(
-                self.hass,
-                url,
-                username=username,
-                password=password,
-                space=space,
-            )
-            try:
-                await client.async_login(otp_code=otp or None)
-            except syn_api.SynologyOtpRequired:
-                errors["otp_code"] = "synology_otp_required"
-            except Exception as err:  # noqa: BLE001 - any failure means bad URL/creds
-                _LOGGER.warning(
-                    "Synology login failed for %s: %s", url, _describe_error(err)
+            address_error = _synology_address_error(url)
+            if address_error:
+                errors["base"] = address_error
+            else:
+                client = syn_api.SynologyClient(
+                    self.hass,
+                    url,
+                    username=username,
+                    password=password,
+                    space=space,
                 )
-                errors["base"] = "synology_cannot_connect"
+                try:
+                    await client.async_login(otp_code=otp or None)
+                except syn_api.SynologyOtpRequired:
+                    errors["otp_code"] = "synology_otp_required"
+                except Exception as err:  # noqa: BLE001 - any failure means bad URL/creds
+                    _LOGGER.warning(
+                        "Synology login failed for %s: %s", url, _describe_error(err)
+                    )
+                    errors["base"] = "synology_cannot_connect"
 
             if not errors:
                 # Login worked, so the URL and credentials are fine. Albums and
@@ -1012,8 +1095,8 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                     CONF_SYNOLOGY_SPACE, default=SYNOLOGY_SPACE_PERSONAL
                 ): vol.In(
                     {
-                        SYNOLOGY_SPACE_PERSONAL: "Personal (My Photos)",
-                        SYNOLOGY_SPACE_SHARED: "Shared Space",
+                        SYNOLOGY_SPACE_PERSONAL: "Personal (My Photos and albums shared with you)",
+                        SYNOLOGY_SPACE_SHARED: "Shared Space (all of its photos)",
                     }
                 ),
                 vol.Optional("otp_code"): str,
@@ -1134,8 +1217,20 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             }
         )
         return self.async_show_form(
-            step_id="synology_select", data_schema=vol.Schema(fields), errors=errors
+            step_id=(
+                "synology_shared"
+                if self._syn_space == SYNOLOGY_SPACE_SHARED
+                else "synology_select"
+            ),
+            data_schema=vol.Schema(fields),
+            errors=errors,
         )
+
+    async def async_step_synology_shared(
+        self, user_input: dict[str, Any] | None = None
+    ) -> FlowResult:
+        """The Shared Space has nothing to pick, so its step only names it."""
+        return await self.async_step_synology_select(user_input)
 
     async def async_step_ugreen(
         self, user_input: dict[str, Any] | None = None
@@ -1499,10 +1594,69 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class GoogleOptionsFlow(config_entries.OptionsFlow):
-    """Control anonymous Google photo metadata enrichment."""
+    """Edit a Google entry's shared albums and its metadata enrichment."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> FlowResult:
-        return await self.async_step_google_metadata(user_input)
+        return await self.async_step_google_menu()
+
+    async def async_step_google_menu(
+        self, user_input: dict[str, Any] | None = None,
+    ) -> FlowResult:
+        # Home Assistant rejects a menu whose step_id has no matching step method.
+        return self.async_show_menu(
+            step_id="google_menu",
+            menu_options=["google_albums", "google_metadata"],
+        )
+
+    async def async_step_google_albums(
+        self, user_input: dict[str, Any] | None = None,
+    ) -> FlowResult:
+        """Add or remove the shared albums this slideshow combines.
+
+        The links live in ``entry.data`` (the coordinator reads them from
+        there), so they are written back into the entry data and the update
+        listener reloads the entry. The entry id is unchanged, so entities,
+        their settings and the hidden-photo list are kept.
+        """
+        entry = self.config_entry
+        errors: dict[str, str] = {}
+        current = album_urls_from_data(entry.data)
+        if user_input is not None:
+            urls, error = _validate_album_urls(user_input.get(CONF_ALBUM_URLS))
+            if error:
+                errors[CONF_ALBUM_URLS] = error
+            else:
+                if urls == current:
+                    return self.async_create_entry(title="", data=dict(entry.options))
+                try:
+                    # The disk cache is served when a refresh fails; it must
+                    # not bring back photos from a removed album. If it can't
+                    # be cleared, leave the albums unchanged (as the Immich
+                    # source editor does).
+                    await _async_clear_item_cache(self.hass, entry.entry_id)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning(
+                        "Could not clear Google album cache for %s (%s)",
+                        entry.entry_id, type(err).__name__,
+                    )
+                    errors["base"] = "google_cache_clear_failed"
+                else:
+                    new_data = {
+                        key: value for key, value in entry.data.items()
+                        if key not in (CONF_ALBUM_URL, CONF_ALBUM_URLS)
+                    }
+                    new_data.update(album_url_data(urls))
+                    self.hass.config_entries.async_update_entry(entry, data=new_data)
+                    return self.async_create_entry(title="", data=dict(entry.options))
+        return self.async_show_form(
+            step_id="google_albums",
+            data_schema=vol.Schema({
+                vol.Required(
+                    CONF_ALBUM_URLS, default=current,
+                ): _album_urls_selector(),
+            }),
+            errors=errors,
+        )
 
     async def async_step_google_metadata(
         self, user_input: dict[str, Any] | None = None,
@@ -1677,8 +1831,23 @@ class ImmichOptionsFlow(config_entries.OptionsFlow):
                 }
                 if not new_data[CONF_IMMICH_FILTER]:
                     new_data.pop(CONF_IMMICH_FILTER)
+                osm_names = bool(user_input.get(
+                    CONF_OSM_PLACE_NAMES,
+                    entry.options.get(CONF_OSM_PLACE_NAMES, DEFAULT_OSM_PLACE_NAMES),
+                ))
+                geocode = bool(user_input.get(
+                    CONF_REVERSE_GEOCODE,
+                    entry.options.get(CONF_REVERSE_GEOCODE, DEFAULT_REVERSE_GEOCODE),
+                ))
+                # When OpenStreetMap names stop replacing Immich's, re-read
+                # every photo so Immich's own names come back; the cache
+                # holds only ours.
+                osm_names_dropped = not (osm_names and geocode) and bool(
+                    entry.options.get(CONF_OSM_PLACE_NAMES, DEFAULT_OSM_PLACE_NAMES)
+                    and entry.options.get(CONF_REVERSE_GEOCODE, DEFAULT_REVERSE_GEOCODE)
+                )
                 try:
-                    if _immich_source_changed(entry.data, new_data):
+                    if osm_names_dropped or _immich_source_changed(entry.data, new_data):
                         await _async_clear_item_cache(self.hass, entry.entry_id)
                 except Exception as err:
                     _LOGGER.warning(
@@ -1689,14 +1858,12 @@ class ImmichOptionsFlow(config_entries.OptionsFlow):
                 else:
                     options = {
                         **entry.options,
-                        CONF_REVERSE_GEOCODE: user_input.get(
-                            CONF_REVERSE_GEOCODE,
-                            entry.options.get(CONF_REVERSE_GEOCODE, DEFAULT_REVERSE_GEOCODE),
-                        ),
+                        CONF_REVERSE_GEOCODE: geocode,
                         CONF_HIDE_HOME_COUNTRY: user_input.get(
                             CONF_HIDE_HOME_COUNTRY,
                             entry.options.get(CONF_HIDE_HOME_COUNTRY, DEFAULT_HIDE_HOME_COUNTRY),
                         ),
+                        CONF_OSM_PLACE_NAMES: osm_names,
                     }
                     self.hass.config_entries.async_update_entry(
                         entry, data=new_data, title=fields[CONF_ALBUM_NAME], options=options
@@ -1711,6 +1878,12 @@ class ImmichOptionsFlow(config_entries.OptionsFlow):
             CONF_IMMICH_IMAGE_SIZE: entry.data.get(
                 CONF_IMMICH_IMAGE_SIZE, DEFAULT_IMMICH_IMAGE_SIZE
             ),
+            CONF_IMMICH_INCLUDE_VIDEOS: bool(entry.data.get(
+                CONF_IMMICH_INCLUDE_VIDEOS, DEFAULT_IMMICH_INCLUDE_VIDEOS
+            )),
+            CONF_IMMICH_LIVE_PHOTOS: bool(entry.data.get(
+                CONF_IMMICH_LIVE_PHOTOS, DEFAULT_IMMICH_LIVE_PHOTOS
+            )),
         }
         if entry.data.get(CONF_IMMICH_FILTER):
             defaults[CONF_IMMICH_FILTER] = entry.data[CONF_IMMICH_FILTER]
@@ -1720,6 +1893,9 @@ class ImmichOptionsFlow(config_entries.OptionsFlow):
             ))): bool,
             vol.Required(CONF_HIDE_HOME_COUNTRY, default=bool(entry.options.get(
                 CONF_HIDE_HOME_COUNTRY, DEFAULT_HIDE_HOME_COUNTRY,
+            ))): bool,
+            vol.Required(CONF_OSM_PLACE_NAMES, default=bool(entry.options.get(
+                CONF_OSM_PLACE_NAMES, DEFAULT_OSM_PLACE_NAMES,
             ))): bool,
         })
         return self.async_show_form(
@@ -1739,7 +1915,10 @@ def _immich_source_changed(old: dict[str, Any], new: dict[str, Any]) -> bool:
         CONF_IMMICH_FILTER,
         CONF_IMMICH_IMAGE_SIZE,
     )
-    return any(old.get(key) != new.get(key) for key in keys)
+    return any(old.get(key) != new.get(key) for key in keys) or any(
+        bool(old.get(key)) != bool(new.get(key))
+        for key in (CONF_IMMICH_INCLUDE_VIDEOS, CONF_IMMICH_LIVE_PHOTOS)
+    )
 
 
 async def _async_clear_item_cache(hass: Any, entry_id: str) -> None:

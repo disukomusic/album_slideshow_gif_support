@@ -5,7 +5,16 @@ import logging
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont, ImageOps, ImageSequence
+from PIL import (
+    Image,
+    ImageColor,
+    ImageDraw,
+    ImageEnhance,
+    ImageFilter,
+    ImageFont,
+    ImageOps,
+    ImageSequence,
+)
 
 from .coordinator import MediaItem
 
@@ -178,6 +187,7 @@ def render_image(
     width: int,
     height: int,
     hints: CropHints | None = None,
+    blur_brightness: float = 1.0,
 ) -> Image.Image:
     """Render img into a (width x height) canvas using the given fill mode."""
     if getattr(img, "is_animated", False):
@@ -222,7 +232,7 @@ def render_image(
     if fill_mode == FILL_CONTAIN:
         return _resize_contain(img, width, height, hints=hints)
     if fill_mode == FILL_BLUR:
-        return _blur_fill(img, width, height, hints=hints)
+        return _blur_fill(img, width, height, hints=hints, brightness=blur_brightness)
     return _resize_cover(img, width, height, hints)
 
 def pair_images(
@@ -237,20 +247,24 @@ def pair_images(
     transparent_divider: bool,
     hints1: CropHints | None = None,
     hints2: CropHints | None = None,
+    blur_brightness: float = 1.0,
 ) -> Image.Image:
     canvas_mode = "RGBA" if transparent_divider else "RGB"
 
     if portrait_canvas:
         top_h = max(1, (target_h - divider) // 2)
         bottom_h = max(1, target_h - divider - top_h)
-        img1_rendered = render_image(img1, fill_mode, target_w, top_h, hints1)
-        img2_rendered = render_image(img2, fill_mode, target_w, bottom_h, hints2)
-        pos1, pos2 = (0, 0), (0, top_h + divider)
+        top_img = render_image(img1, fill_mode, target_w, top_h, hints1, blur_brightness)
+        bottom_img = render_image(img2, fill_mode, target_w, bottom_h, hints2, blur_brightness)
+        canvas.paste(top_img.convert(canvas_mode), (0, 0))
+        canvas.paste(bottom_img.convert(canvas_mode), (0, top_h + divider))
+        safe_close(top_img)
+        safe_close(bottom_img)
     else:
         left_w = max(1, (target_w - divider) // 2)
         right_w = max(1, target_w - divider - left_w)
-        img1_rendered = render_image(img1, fill_mode, left_w, target_h, hints1)
-        img2_rendered = render_image(img2, fill_mode, right_w, target_h, hints2)
+        img1_rendered = render_image(img1, fill_mode, left_w, target_h, hints1, blur_brightness)
+        img2_rendered = render_image(img2, fill_mode, right_w, target_h, hints2, blur_brightness)
         pos1, pos2 = (0, 0), (left_w + divider, 0)
 
     def _paste_clean(canvas: Image.Image, src: Image.Image, pos: tuple[int, int]) -> None:
@@ -277,10 +291,15 @@ def pair_images(
             safe_close(img2_rendered)
         return canvas
 
-    # Reconstruct full frame lists (head + tail frames)
-    frames1 = [img1_rendered] + list(getattr(img1_rendered, "_frames", None) or [])
-    frames2 = [img2_rendered] + list(getattr(img2_rendered, "_frames", None) or [])
-    max_frames = max(len(frames1), len(frames2))
+    left_w = max(1, (target_w - divider) // 2)
+    right_w = max(1, target_w - divider - left_w)
+    left_img = render_image(img1, fill_mode, left_w, target_h, hints1, blur_brightness)
+    right_img = render_image(img2, fill_mode, right_w, target_h, hints2, blur_brightness)
+    canvas.paste(left_img.convert(canvas_mode), (0, 0))
+    canvas.paste(right_img.convert(canvas_mode), (left_w + divider, 0))
+    safe_close(left_img)
+    safe_close(right_img)
+    return canvas
 
     src_anim = (
         img1_rendered
@@ -314,6 +333,7 @@ def render_pair_photo(
     portrait_canvas: bool,
     divider: int,
     fill_mode: str,
+    blur_brightness: float = 1.0,
 ) -> bytes:
     """Render one safe photo from an already composed pair without source I/O."""
     if photo_position not in (0, 1):
@@ -345,7 +365,7 @@ def render_pair_photo(
                 return encode_image(rendered)
 
         with paired.crop(box) as photo:
-            with render_image(photo, fill_mode, width, height) as rendered:
+            with render_image(photo, fill_mode, width, height, None, blur_brightness) as rendered:
                 return encode_image(rendered)
 
 
@@ -740,8 +760,13 @@ def _blur_fill(
     target_w: int,
     target_h: int,
     hints: CropHints | None = None,
+    brightness: float = 1.0,
 ) -> Image.Image:
-    """Fast blur fill: downscale 8x, apply small Gaussian blur, and upscale."""
+    bg = _resize_cover(img, target_w, target_h).filter(ImageFilter.GaussianBlur(radius=24))
+    if brightness < 1:
+        dimmed = ImageEnhance.Brightness(bg).enhance(max(0.0, brightness))
+        safe_close(bg)
+        bg = dimmed
     src_w, src_h = img.size
     if src_w <= 0 or src_h <= 0:
         return Image.new("RGB", (target_w, target_h), (0, 0, 0))

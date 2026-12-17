@@ -10,10 +10,13 @@ import math
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any
+from urllib.parse import quote
 
 import aiohttp
 import async_timeout
+from yarl import URL
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -36,13 +39,20 @@ from .const import (
     CONF_REVERSE_GEOCODE,
     CONF_HIDE_HOME_COUNTRY,
     DEFAULT_HIDE_HOME_COUNTRY,
+    CONF_OSM_PLACE_NAMES,
+    DEFAULT_OSM_PLACE_NAMES,
     CONF_IMMICH_URL,
     CONF_IMMICH_API_KEY,
     CONF_IMMICH_SELECTION_TYPE,
     CONF_IMMICH_SELECTION_ID,
     CONF_IMMICH_IMAGE_SIZE,
+    CONF_IMMICH_INCLUDE_VIDEOS,
+    CONF_IMMICH_LIVE_PHOTOS,
     CONF_IMMICH_FILTER,
     DEFAULT_IMMICH_IMAGE_SIZE,
+    DEFAULT_IMMICH_INCLUDE_VIDEOS,
+    DEFAULT_IMMICH_LIVE_PHOTOS,
+    IMMICH_IMAGE_PREVIEW,
     CONF_PHOTOPRISM_URL,
     CONF_PHOTOPRISM_AUTH_METHOD,
     CONF_PHOTOPRISM_TOKEN,
@@ -111,10 +121,15 @@ from .const import (
     PROVIDER_ENTE,
     PROVIDER_UGREEN,
 )
+from .google_albums import album_urls_from_data
 from .store import SlideshowStore
 
 _LOGGER = logging.getLogger(__name__)
 _GOOGLE_METADATA_INTERVAL = 1.0
+# Signed iCloud links: renew this many seconds before they expire, and refresh
+# the album for new links at most this often.
+_LINK_EXPIRY_MARGIN = 60
+_LINK_RENEW_COOLDOWN = 60.0
 
 
 @dataclass
@@ -162,10 +177,32 @@ class MediaItem:
     # True when ``location`` came from our OpenStreetMap lookup rather than
     # the provider, so it can be re-formatted from the place cache.
     location_geocoded: bool = False
+    # Upstream playback URL for a video item (``url`` is then its poster
+    # still), or for a Live Photo's motion clip (``live_photo``; ``url`` is
+    # the photo). Fetched server-side by the video proxy view only, so
+    # provider credentials never reach the browser. ``duration_ms`` is the
+    # clip length (videos only).
+    video_url: str | None = None
+    duration_ms: int | None = None
+    live_photo: bool = False
+    # Provider file path (Immich ``originalPath``), shown by the card's
+    # ``path`` caption.
+    source_path: str | None = None
+    # Google Photos only: the shared-album link this photo was read from.
+    # Entries can combine several albums, and per-photo metadata has to be
+    # requested from the album that actually contains the photo.
+    source_album_url: str | None = None
+    # Runtime-only description of the stream a video is served as (see
+    # ``async_video_info``); not persisted.
+    video_info: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if self.photo_id is None:
             self.photo_id = _photo_identifier(self.source_id)
+
+    @property
+    def is_video(self) -> bool:
+        return bool(self.video_url) and not self.live_photo
 
 
 def _photo_identifier(source_id: str | None) -> str | None:
@@ -182,6 +219,7 @@ _VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".3gp", ".mts", 
 # exhaust memory.
 _MEDIA_SOURCE_MAX_ITEMS = 5000
 _MEDIA_SOURCE_MAX_DEPTH = 8
+_MEDIA_LINK_LIFETIME = timedelta(minutes=5)
 
 # System/metadata folders and files that some sources (notably Synology)
 # expose but which are never user photos.
@@ -244,6 +282,14 @@ def _normalize_resolved_url(url: str, base_url: str) -> str:
         return f"{base_url.rstrip('/')}{url}"
     return url
 
+
+def _without_auth_sig(url: str) -> str:
+    """Drop an ``authSig`` saved by older versions; links are signed per download."""
+    if "authSig=" not in url:
+        return url
+    parsed = URL(url)
+    return str(parsed.with_query([(k, v) for k, v in parsed.query.items() if k != "authSig"]))
+
 _SKIP_DIR_PREFIXES = (".", "@", "#")
 
 
@@ -274,6 +320,38 @@ def _photo_base_key(url: str | None) -> str | None:
     base = url.split("?", 1)[0]
     base = _PHOTO_SIZE_SUFFIX_RE.sub("", base)
     return base or None
+
+
+def _tag_album(items: list[MediaItem], album_url: str) -> None:
+    """Record which shared album each Google item was read from."""
+    for item in items:
+        item.source_album_url = album_url
+
+
+def _merge_album_items(item_lists: list[list[MediaItem]]) -> list[MediaItem]:
+    """Combine several albums' items into one list without duplicates.
+
+    The same photo in two shared albums gets a different media key and URL in
+    each, so it is matched by when it was taken, its size and its file size;
+    photos without a date fall back to the media key or the stable part of
+    the URL. Only photos already seen in an earlier album are dropped, so
+    burst shots within one album stay. The first album that contains a photo
+    keeps it; overall order is album by album.
+    """
+    merged: list[MediaItem] = []
+    seen: set[tuple] = set()
+    for items in item_lists:
+        album_keys: set[tuple] = set()
+        for item in items:
+            keys = {("id", item.source_id or _photo_base_key(item.url) or item.url)}
+            if item.captured_at and item.width and item.height:
+                keys.add(("shot", item.captured_at, item.width, item.height, item.byte_size))
+            if keys & seen:
+                continue
+            album_keys |= keys
+            merged.append(item)
+        seen |= album_keys
+    return merged
 
 
 def _enrich_missing_dates(
@@ -505,9 +583,12 @@ _NAME_PREFIXES = (
     "village of ", "town of ", "city of ",
 )
 
-# How many EXIF reads to perform between cache flushes. Bigger batches
-# mean fewer Store writes but more rework if HA is killed mid-scan.
+# How many EXIF reads to perform between listener updates, and the minimum
+# time between items-cache writes during a pass (the cache holds every item,
+# so writing it per batch is costly on large libraries; the pass still saves
+# when it finishes or is cancelled).
 _EXIF_BATCH_SAVE = 25
+_ENRICHMENT_SAVE_INTERVAL = 60.0
 _GEOCODE_BATCH_SAVE = 10
 
 # Cap a single Nextcloud enrichment download. EXIF/IPTC/XMP live in the first
@@ -1145,8 +1226,18 @@ class AlbumCoordinator(DataUpdateCoordinator):
                 CONF_IMMICH_URL, CONF_IMMICH_API_KEY, CONF_IMMICH_SELECTION_TYPE,
                 CONF_IMMICH_SELECTION_ID, CONF_IMMICH_FILTER, CONF_IMMICH_IMAGE_SIZE,
             )]
+            # Appended only when enabled so existing caches stay valid.
+            if entry.data.get(CONF_IMMICH_INCLUDE_VIDEOS):
+                source.append("videos")
+            if entry.data.get(CONF_IMMICH_LIVE_PHOTOS):
+                source.append("live_photos")
             self._immich_cache_source = sha256(json.dumps(source).encode()).hexdigest()
-        self.album_url: str | None = entry.data.get(CONF_ALBUM_URL)
+        # Google: one or more shared-album links. ``album_url`` stays the
+        # first (primary) link for code paths that only need one.
+        self.album_urls: list[str] = album_urls_from_data(entry.data)
+        self.album_url: str | None = (
+            self.album_urls[0] if self.album_urls else entry.data.get(CONF_ALBUM_URL)
+        )
         self.local_path: str | None = entry.data.get(CONF_LOCAL_PATH)
         self.recursive: bool = bool(entry.data.get(CONF_RECURSIVE, True))
         self.media_content_id: str | None = entry.data.get(CONF_MEDIA_CONTENT_ID)
@@ -1199,6 +1290,7 @@ class AlbumCoordinator(DataUpdateCoordinator):
         # every refresh so a stalled run from a previous interval never
         # accumulates.
         self._enrichment_task: asyncio.Task | None = None
+        self._startup_refresh_task: asyncio.Task | None = None
         # Progress data exposed to the diagnostic sensor. ``phase`` is
         # ``None``/``"exif"``/``"geocoding"``/``"done"``.
         self._enrich_progress: dict[str, Any] = {
@@ -1208,6 +1300,10 @@ class AlbumCoordinator(DataUpdateCoordinator):
             "geocode_total": 0,
             "geocode_done": 0,
         }
+        # Per-item enrichment in flight, shared by the background pass and
+        # on-demand requests from the camera so an item is fetched once.
+        self._enrich_inflight: dict[int, asyncio.Task] = {}
+        self._last_items_save: float | None = None
 
         super().__init__(
             hass,
@@ -1287,11 +1383,20 @@ class AlbumCoordinator(DataUpdateCoordinator):
             self._schedule_enrichment(data)
         elif self.provider in ENRICHING_PROVIDERS and items:
             # Carry forward EXIF/geocode metadata for items we've already
-            # scanned this session; new items get filled in by the
-            # background worker below.
-            prior_items = (self.data or {}).get("items") if isinstance(self.data, dict) else None
+            # scanned, this session or (after a restart) in the items cache
+            # on disk; new items get filled in by the background worker
+            # below. Session items come last so they win over the cache.
+            prior_items = list((self.data or {}).get("items") or []) if isinstance(self.data, dict) else []
+            if not self._items_cache_loaded:
+                cached = await self._load_cached_items()
+                prior_items = (cached or {}).get("items", []) + prior_items
+                self._items_cache_loaded = True
             if prior_items:
                 _merge_prior_enrichment(items, prior_items)
+                _LOGGER.debug(
+                    "Album cache: %d of %d items already have their details",
+                    sum(1 for it in items if not self._needs_enrichment(it)), len(items),
+                )
             await self._relabel_from_place_cache(items)
             self._schedule_enrichment(data)
 
@@ -1309,6 +1414,66 @@ class AlbumCoordinator(DataUpdateCoordinator):
                 return cached
 
         return data
+
+    async def async_prepare_startup(self) -> bool:
+        """Check Google albums and expose cached photos before scraping them."""
+        if self.provider != PROVIDER_GOOGLE_SHARED:
+            return False
+
+        from . import google_scraper
+
+        if not self.album_urls:
+            return False
+
+        session = async_get_clientsession(self.hass)
+        checks = await asyncio.gather(
+            *(google_scraper.fetch_metadata_keys(session, url) for url in self.album_urls),
+            return_exceptions=True,
+        )
+        available = [
+            url for url, result in zip(self.album_urls, checks)
+            if not isinstance(result, BaseException)
+        ]
+        for index, result in enumerate(checks, start=1):
+            if isinstance(result, BaseException):
+                _LOGGER.warning(
+                    "Google shared album %d of %d is not reachable (%s)",
+                    index, len(checks), result,
+                )
+        if not available:
+            raise UpdateFailed("None of the Google shared albums are reachable")
+
+        cached = await self._load_cached_items()
+        cached = cached or {"title": self.entry.title, "items": []}
+        primary = self.album_urls[0]
+        cached_items = cached.get("items") or []
+        cached["items"] = [
+            item for item in cached_items
+            if (item.source_album_url or primary) in available
+        ]
+        cached["title"] = cached.get("title") or self.entry.title
+        self.async_set_updated_data(cached)
+        return True
+
+    def async_startup_refresh(self) -> None:
+        """Refresh Google albums after cached entities are ready."""
+        self._startup_refresh_task = self.hass.async_create_background_task(
+            self.async_refresh(),
+            name=f"album_slideshow_startup_refresh_{self.entry.entry_id}",
+        )
+
+    async def async_cancel_startup_refresh(self) -> None:
+        task = self._startup_refresh_task
+        if task is None or task.done():
+            self._startup_refresh_task = None
+            return
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001 - unloading must continue
+            pass
+        finally:
+            self._startup_refresh_task = None
 
     async def _cancel_enrichment(self) -> None:
         """Cancel and reap any in-flight background enrichment task."""
@@ -1367,6 +1532,14 @@ class AlbumCoordinator(DataUpdateCoordinator):
         return bool(options.get(CONF_REVERSE_GEOCODE, DEFAULT_REVERSE_GEOCODE))
 
     @property
+    def _osm_replaces_service_places(self) -> bool:
+        """True when OpenStreetMap names replace the photo service's own."""
+        options = getattr(getattr(self, "entry", None), "options", None) or {}
+        return self.reverse_geocode_enabled and bool(
+            options.get(CONF_OSM_PLACE_NAMES, DEFAULT_OSM_PLACE_NAMES)
+        )
+
+    @property
     def _hidden_home_country(self) -> str | None:
         """Country code to leave out of place labels, if the user asked for that."""
         options = getattr(getattr(self, "entry", None), "options", None) or {}
@@ -1378,7 +1551,7 @@ class AlbumCoordinator(DataUpdateCoordinator):
         """True for items with GPS whose place isn't cached yet."""
         if item.latitude is None or item.longitude is None:
             return False
-        if item.location and not item.location_geocoded:
+        if item.location and not item.location_geocoded and not self._osm_replaces_service_places:
             return False  # The provider's own label.
         return _geocode_cache_key(item.latitude, item.longitude) not in self._geocode_cache
 
@@ -1389,23 +1562,28 @@ class AlbumCoordinator(DataUpdateCoordinator):
         stay visible until a new lookup replaces them.
         """
         home = self._hidden_home_country
+        replace = self._osm_replaces_service_places
         changed = 0
         for item in items:
             if item.latitude is None or item.longitude is None:
                 continue
             key = _geocode_cache_key(item.latitude, item.longitude)
             legacy = self._geocode_legacy.get(key)
-            if item.location and not item.location_geocoded:
+            service_label = bool(item.location) and not item.location_geocoded
+            if service_label and not replace:
                 if item.location != legacy:
                     continue
                 item.location_geocoded = True
+                service_label = False
             place = self._geocode_cache.get(key)
             if place is None:
-                if legacy and not item.location:
+                if legacy and (service_label or not item.location):
                     item.location, item.location_geocoded = legacy, True
                     changed += 1
                 continue
             label = _format_place(place, home)
+            if label is None and service_label:
+                continue
             if label != item.location or not item.location_geocoded:
                 item.location, item.location_geocoded = label, True
                 changed += 1
@@ -1448,7 +1626,12 @@ class AlbumCoordinator(DataUpdateCoordinator):
                 "geocode_total": 0,
                 "geocode_done": 0,
             }
+            _LOGGER.debug("Album enrichment: all %d items have their details", len(items))
             return
+        _LOGGER.debug(
+            "Album enrichment: starting background pass for %d of %d items%s",
+            len(unscanned), len(items), " plus place names" if needs_geocode else "",
+        )
         self._enrich_progress = {
             "phase": "exif",
             "exif_total": len(items),
@@ -1469,23 +1652,27 @@ class AlbumCoordinator(DataUpdateCoordinator):
             _LOGGER.debug("Album cache: failed to load (%s)", err)
             return None
         if not isinstance(payload, dict):
+            _LOGGER.debug("Album cache: nothing saved yet")
             return None
 
         cached_source = payload.get("immich_source")
         if cached_source is not None and cached_source != getattr(self, "_immich_cache_source", None):
+            _LOGGER.debug("Album cache: ignoring saved items, the Immich source changed")
             return None
 
         raw_items = payload.get("items")
         if not isinstance(raw_items, list):
+            _LOGGER.debug("Album cache: ignoring saved data without an item list")
             return None
 
         items: list[MediaItem] = []
+        media_source = getattr(self, "provider", None) == PROVIDER_MEDIA_SOURCE
         for raw in raw_items:
             if not isinstance(raw, dict) or not raw.get("url"):
                 continue
             try:
                 items.append(MediaItem(
-                    url=raw["url"],
+                    url=_without_auth_sig(raw["url"]) if media_source else raw["url"],
                     width=raw.get("width"),
                     height=raw.get("height"),
                     mime_type=raw.get("mime_type"),
@@ -1509,10 +1696,20 @@ class AlbumCoordinator(DataUpdateCoordinator):
                     } if isinstance(raw.get("camera_metadata"), dict) else None,
                     google_location_scanned=bool(raw.get("google_location_scanned", False)),
                     location_geocoded=bool(raw.get("location_geocoded", False)),
+                    video_url=raw.get("video_url") if isinstance(raw.get("video_url"), str) else None,
+                    duration_ms=raw.get("duration_ms") if isinstance(raw.get("duration_ms"), int) else None,
+                    source_path=raw.get("source_path") if isinstance(raw.get("source_path"), str) else None,
+                    live_photo=bool(raw.get("live_photo", False)),
+                    source_album_url=raw.get("source_album_url")
+                    if isinstance(raw.get("source_album_url"), str) else None,
                 ))
             except Exception:
                 continue
 
+        _LOGGER.debug(
+            "Album cache: loaded %d saved items (%d skipped as unreadable)",
+            len(items), len(raw_items) - len(items),
+        )
         self._apply_google_location_privacy(items)
         return {
             "title": payload.get("title"),
@@ -1549,6 +1746,11 @@ class AlbumCoordinator(DataUpdateCoordinator):
                     "camera_metadata": it.camera_metadata,
                     "google_location_scanned": it.google_location_scanned,
                     "location_geocoded": it.location_geocoded,
+                    "video_url": it.video_url,
+                    "duration_ms": it.duration_ms,
+                    "source_path": it.source_path,
+                    "live_photo": it.live_photo,
+                    "source_album_url": it.source_album_url,
                 }
                 for it in items
             ],
@@ -1559,6 +1761,8 @@ class AlbumCoordinator(DataUpdateCoordinator):
             await self._items_cache_store.async_save(payload)
         except Exception as err:  # pragma: no cover - storage layer
             _LOGGER.debug("Album cache: failed to save (%s)", err)
+        else:
+            _LOGGER.debug("Album cache: saved %d items", len(items))
 
     async def _update_local_folder(self) -> dict[str, Any]:
         if not self.local_path:
@@ -1655,12 +1859,11 @@ class AlbumCoordinator(DataUpdateCoordinator):
             if resolved is None:
                 continue
             raw = resolved[0]
-            # ``async_resolve_media`` returns an UNSIGNED ``/media/...`` path
-            # when called directly (the frontend's websocket handler is what
-            # normally signs it). Fetching an unsigned local-media path
-            # server-side gets a 401, so sign it ourselves before use.
+            # Stored unsigned and signed before each download (see
+            # ``media_link_signature``): Home Assistant's signing key changes
+            # on every restart, so a saved signature stops working.
             if isinstance(raw, str) and raw.startswith("/"):
-                raw = self._sign_media_path(raw)
+                raw = quote(raw)
             url = _normalize_resolved_url(raw, base_url)
             if not url:
                 continue
@@ -1683,28 +1886,32 @@ class AlbumCoordinator(DataUpdateCoordinator):
             "items": items,
         }
 
+    def media_link_signature(self, url: str) -> str | None:
+        """Return a fresh ``authSig`` for one of Home Assistant's own media links."""
+        if getattr(self, "provider", None) != PROVIDER_MEDIA_SOURCE:
+            return None
+        base = self._internal_base_url().rstrip("/")
+        if not base or not url.startswith(f"{base}/"):
+            return None
+        return URL(self._sign_media_path(url[len(base):])).query.get("authSig")
+
     def _sign_media_path(self, path: str) -> str:
-        """Sign a relative ``/media/...`` path so it can be fetched server-side.
+        """Sign a quoted ``/media/...`` path so it can be fetched server-side.
 
         Mirrors what Home Assistant's ``media_source/resolve_media`` websocket
-        handler does: quote the path and append an ``authSig`` signature. Uses
-        the content user so signing works from a background task with no
-        request context (the same mechanism that lets Cast devices fetch local
-        media). Signs for a window comfortably longer than the album refresh
-        interval; every refresh re-signs, so URLs stay fresh.
+        handler does: append an ``authSig`` signature. Uses the content user
+        so signing works from a background task with no request context (the
+        same mechanism that lets Cast devices fetch local media). The download
+        follows right away, so the signature only needs to live briefly.
         """
-        from urllib.parse import quote
-
         try:
             from homeassistant.components.http.auth import async_sign_path
         except Exception:  # pragma: no cover - http always present
             return path
 
-        quoted = quote(path)
-        expiration = timedelta(hours=max(48, int(self.store.refresh_hours) * 2 + 1))
         for kwargs in ({"use_content_user": True}, {}):
             try:
-                return async_sign_path(self.hass, quoted, expiration, **kwargs)
+                return async_sign_path(self.hass, path, _MEDIA_LINK_LIFETIME, **kwargs)
             except TypeError:
                 # Older/newer signature without ``use_content_user``.
                 continue
@@ -1788,6 +1995,12 @@ class AlbumCoordinator(DataUpdateCoordinator):
         sel_type = self.entry.data.get(CONF_IMMICH_SELECTION_TYPE)
         sel_id = self.entry.data.get(CONF_IMMICH_SELECTION_ID)
         size = self.entry.data.get(CONF_IMMICH_IMAGE_SIZE, DEFAULT_IMMICH_IMAGE_SIZE)
+        include_videos = bool(
+            self.entry.data.get(CONF_IMMICH_INCLUDE_VIDEOS, DEFAULT_IMMICH_INCLUDE_VIDEOS)
+        )
+        live_photos = bool(
+            self.entry.data.get(CONF_IMMICH_LIVE_PHOTOS, DEFAULT_IMMICH_LIVE_PHOTOS)
+        )
         if not url or not api_key or not sel_type:
             raise UpdateFailed("Immich provider is missing URL, API key, or selection")
 
@@ -1814,7 +2027,9 @@ class AlbumCoordinator(DataUpdateCoordinator):
         self.image_request_headers = dict(client.image_headers)
 
         try:
-            assets = await client.async_collect_assets(sel_type, sel_id, filter_body)
+            assets = await client.async_collect_assets(
+                sel_type, sel_id, filter_body, include_videos
+            )
         except Exception as err:
             raise UpdateFailed(f"Error querying Immich: {err}") from err
 
@@ -1831,18 +2046,46 @@ class AlbumCoordinator(DataUpdateCoordinator):
             ) or immich_api._to_epoch_ms(a.get("fileCreatedAt"))
             w = a.get("width")
             h = a.get("height")
+            is_video = immich_api.is_video_item(a)
+            motion_id = immich_api.live_photo_video_id(a) if live_photos else None
+            if is_video:
+                video_url = immich_api.build_video_url(client.base_url, aid)
+            elif motion_id:
+                video_url = immich_api.build_video_url(client.base_url, motion_id)
+            else:
+                video_url = None
             items.append(
                 MediaItem(
-                    url=immich_api.build_image_url(client.base_url, aid, size),
+                    # A video's poster still is its preview thumbnail: the
+                    # ``original`` endpoint would return the video file and
+                    # ``fullsize`` is only generated for images.
+                    url=immich_api.build_image_url(
+                        client.base_url, aid, IMMICH_IMAGE_PREVIEW if is_video else size
+                    ),
                     width=w if isinstance(w, int) else None,
                     height=h if isinstance(h, int) else None,
                     mime_type=None,
                     filename=a.get("originalFileName"),
                     captured_at=captured,
                     source_id=aid,
+                    video_url=video_url,
+                    live_photo=bool(motion_id),
+                    duration_ms=(
+                        immich_api.parse_duration_ms(a.get("duration")) if is_video else None
+                    ),
+                    source_path=(
+                        a.get("originalPath") if isinstance(a.get("originalPath"), str) else None
+                    ),
                 )
             )
 
+        _LOGGER.debug(
+            "Immich %s: %d assets (%d videos, %d Live Photos)",
+            self.entry.title,
+            len(items),
+            sum(1 for item in items if item.is_video),
+            sum(1 for item in items if item.live_photo),
+        )
         return {
             "title": self.entry.title,
             "items": items,
@@ -1928,7 +2171,8 @@ class AlbumCoordinator(DataUpdateCoordinator):
         the newer CloudKit backend used by iOS 26/macOS 26 share links. Both
         carry capture date and caption inline, so there is no enrichment pass.
         Signed image URLs are resolved up front and expire after a while, so
-        they are refreshed on every album refresh (like Google Photos).
+        they are refreshed on every album refresh, and sooner when one expires
+        (see ``async_renew_link``).
         """
         from . import icloud as icloud_api
 
@@ -2023,6 +2267,65 @@ class AlbumCoordinator(DataUpdateCoordinator):
             "title": self.entry.title,
             "items": items,
         }
+
+    @property
+    def signed_links(self) -> bool:
+        """True when image links expire and each refresh signs them again."""
+        return self.provider == PROVIDER_ICLOUD
+
+    def download_key(self, url: str) -> str:
+        """Cache key for a downloaded image that survives its link being re-signed."""
+        from . import icloud as icloud_api
+
+        return f"icloud:{icloud_api.link_key(url)}" if self.signed_links else url
+
+    def link_expired(self, url: str) -> bool:
+        """True once a signed link is about to expire."""
+        if not self.signed_links:
+            return False
+        from . import icloud as icloud_api
+
+        expires_at = icloud_api.link_expires_at(url)
+        return expires_at is not None and time.time() >= expires_at - _LINK_EXPIRY_MARGIN
+
+    async def async_renew_link(self, url: str) -> str | None:
+        """Return a newer link for the same photo, refreshing the album if needed.
+
+        iCloud links expire long before the album's next scheduled refresh
+        (CloudKit links after about 15 minutes). Concurrent callers share one
+        refresh, and refreshes run at most once a minute. Returns ``None``
+        when there is no newer link.
+        """
+        if not self.signed_links:
+            return None
+        fresh = self._current_link(url)
+        if fresh == url:
+            task = getattr(self, "_link_renewal", None)
+            if task is None:
+                renewed_at = getattr(self, "_links_renewed_at", None)
+                if renewed_at is not None and time.monotonic() - renewed_at < _LINK_RENEW_COOLDOWN:
+                    return None
+                self._links_renewed_at = time.monotonic()
+                _LOGGER.debug("iCloud photo links expired, refreshing the album")
+                task = self._link_renewal = self.hass.async_create_background_task(
+                    self.async_refresh(),
+                    name=f"album_slideshow_renew_links_{self.entry.entry_id}",
+                )
+                task.add_done_callback(lambda _task: setattr(self, "_link_renewal", None))
+            # Shielded: a dropped preload must not cancel a refresh others await.
+            await asyncio.shield(task)
+            fresh = self._current_link(url)
+        return fresh if fresh != url else None
+
+    def _current_link(self, url: str) -> str | None:
+        """The album's current link for the photo behind ``url``, if still listed."""
+        from . import icloud as icloud_api
+
+        key = icloud_api.link_key(url)
+        for item in (getattr(self, "data", None) or {}).get("items") or ():
+            if icloud_api.link_key(item.url) == key:
+                return item.url
+        return None
 
     async def _update_synology(self) -> dict[str, Any]:
         """Fetch photos from a Synology Photos library via its web API.
@@ -2569,6 +2872,33 @@ class AlbumCoordinator(DataUpdateCoordinator):
                 return candidate, {}
         return None, {}
 
+    async def async_video_info(self, item: MediaItem) -> dict[str, Any]:
+        """Describe the stream a video slide is served as; cached per item.
+
+        Used for the card's ``video_version`` caption: whether Immich serves
+        its transcoded copy or the original, and the stream's bitrate.
+        """
+        if item.video_info is not None:
+            return item.video_info
+        if self.provider != PROVIDER_IMMICH or not item.source_id or not item.is_video:
+            return {}
+        from . import immich as immich_api
+
+        client = immich_api.ImmichClient(
+            self.hass,
+            self.entry.data.get(CONF_IMMICH_URL),
+            self.entry.data.get(CONF_IMMICH_API_KEY),
+        )
+        content_type, served = await client.async_probe_video(item.source_id)
+        if item.byte_size is None:
+            # Enrichment may not have reached this item yet.
+            info = immich_api.parse_asset_exif(await client.async_get_asset(item.source_id))
+            item.byte_size = info.get("byte_size")
+        item.video_info = immich_api.describe_video(
+            content_type, served, item.byte_size, item.duration_ms
+        )
+        return item.video_info
+
     async def _enrich_immich_item(self, item: MediaItem) -> None:
         """Fetch Immich metadata and the face boxes used for cropping."""
         from . import immich as immich_api
@@ -2614,11 +2944,15 @@ class AlbumCoordinator(DataUpdateCoordinator):
                 if "latitude" in info and "longitude" in info:
                     item.latitude = info["latitude"]
                     item.longitude = info["longitude"]
-                if "location" in info:
+                if "location" in info and not (
+                    item.location_geocoded and self._osm_replaces_service_places
+                ):
                     item.location = info["location"]
                     item.location_geocoded = False
                 if "description" in info:
                     item.description = info["description"]
+                if "byte_size" in info:
+                    item.byte_size = info["byte_size"]
                 item.exif_scanned = True
             else:
                 if asset is None:
@@ -2670,7 +3004,9 @@ class AlbumCoordinator(DataUpdateCoordinator):
             async with aiohttp.ClientSession(
                 cookie_jar=aiohttp.DummyCookieJar(), trust_env=False,
             ) as session:
-                keys = None
+                # Metadata keys are per shared album; fetch each album's keys
+                # once, the first time one of its photos needs them.
+                keys_by_album: dict[str | None, Any] = {}
                 for item, location_job in jobs:
                     delay = next_request - loop.time()
                     if delay > 0:
@@ -2701,8 +3037,11 @@ class AlbumCoordinator(DataUpdateCoordinator):
                             item.location_geocoded = False
                             item.google_location_scanned = True
                         else:
+                            album = item.source_album_url or self.album_url
+                            keys = keys_by_album.get(album)
                             if keys is None:
-                                keys = await google_scraper.fetch_metadata_keys(session, self.album_url)
+                                keys = await google_scraper.fetch_metadata_keys(session, album)
+                                keys_by_album[album] = keys
                             metadata = await google_scraper.fetch_photo_metadata(
                                 session, keys, item.source_id,
                             )
@@ -2775,6 +3114,73 @@ class AlbumCoordinator(DataUpdateCoordinator):
             item.location_geocoded = False
         item.exif_scanned = True
 
+    async def async_enrich_item(self, item: MediaItem) -> bool:
+        """Enrich one item now, sharing the work with the background pass.
+
+        The camera calls this just before rendering a slide so faces (for
+        cropping) and caption metadata are in place without waiting for the
+        pass to reach the item. Concurrent callers await the same fetch.
+        Returns whether metadata was fetched (``False``: nothing to do).
+        """
+        if self.provider == PROVIDER_GOOGLE_SHARED or not self._needs_enrichment(item):
+            return False
+        inflight = getattr(self, "_enrich_inflight", None)
+        if inflight is None:
+            inflight = self._enrich_inflight = {}
+        key = id(item)
+        task = inflight.get(key)
+        if task is None:
+            task = self.hass.async_create_background_task(
+                self._enrich_one(item),
+                name=f"album_slideshow_enrich_item_{self.entry.entry_id}",
+            )
+            inflight[key] = task
+            task.add_done_callback(lambda _task: inflight.pop(key, None))
+        # Shielded: a cancelled caller (e.g. a dropped preload) must not
+        # abandon a fetch another caller is waiting on.
+        return await asyncio.shield(task)
+
+    async def _enrich_one(self, item: MediaItem) -> bool:
+        """Fetch one item's metadata from its provider; never raises."""
+        try:
+            if self.provider == PROVIDER_IMMICH:
+                await self._enrich_immich_item(item)
+            elif self.provider == PROVIDER_NEXTCLOUD:
+                await self._enrich_nextcloud_item(item)
+            elif self.provider == PROVIDER_UGREEN:
+                await self._enrich_ugreen_item(item)
+            elif item.url.startswith("file://"):
+                path = Path(item.url[len("file://"):])
+                info = await self.hass.async_add_executor_job(_read_local_exif, path)
+                if "captured_at" in info:
+                    item.captured_at = info["captured_at"]
+                if "description" in info:
+                    item.description = info["description"]
+                if "latitude" in info and "longitude" in info:
+                    item.latitude = info["latitude"]
+                    item.longitude = info["longitude"]
+                item.exif_scanned = True
+            else:
+                # Nothing to read for remote files without a provider API.
+                item.exif_scanned = True
+                return False
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("%s enrich error: %s", self.provider, err)
+            item.exif_scanned = True
+        self._enrich_progress["exif_done"] = self._enrich_progress.get("exif_done", 0) + 1
+        return True
+
+    async def _flush_enrichment(self, data: dict[str, Any]) -> None:
+        """Persist progress (at most once a minute) and notify listeners."""
+        now = time.monotonic()
+        last = getattr(self, "_last_items_save", None)
+        if last is None or now - last >= _ENRICHMENT_SAVE_INTERVAL:
+            self._last_items_save = now
+            await self._save_cached_items(data)
+        self.async_set_updated_data(data)
+
     async def _enrich_items_background(self, data: dict[str, Any]) -> None:
         """Read EXIF for unscanned local files, then reverse-geocode.
 
@@ -2790,110 +3196,28 @@ class AlbumCoordinator(DataUpdateCoordinator):
         if not items:
             return
 
-        scanned_since_save = 0
+        pending = 0
         try:
             for idx, item in enumerate(items):
                 if not self._needs_enrichment(item):
                     # Fast path: yield occasionally so we don't starve
                     # the event loop when (re-)visiting a long list of
-                    # already-processed items.
+                    # already-processed items (including ones the camera
+                    # enriched on demand).
                     if idx % _ENRICHMENT_FAST_PATH_YIELD_EVERY == 0:
                         await asyncio.sleep(0)
                     continue
 
-                if self.provider == PROVIDER_IMMICH:
-                    try:
-                        await self._enrich_immich_item(item)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as err:  # noqa: BLE001
-                        _LOGGER.debug("Immich enrich error: %s", err)
-                        item.exif_scanned = True
-                    scanned_since_save += 1
-                    self._enrich_progress["exif_done"] = (
-                        self._enrich_progress.get("exif_done", 0) + 1
-                    )
-                    if scanned_since_save >= _EXIF_BATCH_SAVE:
-                        scanned_since_save = 0
-                        await self._save_cached_items(data)
-                        self.async_set_updated_data(data)
+                if not await self.async_enrich_item(item):
                     continue
-
-                if self.provider == PROVIDER_NEXTCLOUD:
-                    try:
-                        await self._enrich_nextcloud_item(item)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as err:  # noqa: BLE001
-                        _LOGGER.debug("Nextcloud enrich error: %s", err)
-                        item.exif_scanned = True
-                    scanned_since_save += 1
-                    self._enrich_progress["exif_done"] = (
-                        self._enrich_progress.get("exif_done", 0) + 1
-                    )
-                    if scanned_since_save >= _EXIF_BATCH_SAVE:
-                        scanned_since_save = 0
-                        await self._save_cached_items(data)
-                        self.async_set_updated_data(data)
-                    continue
-
-                if self.provider == PROVIDER_UGREEN:
-                    try:
-                        await self._enrich_ugreen_item(item)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as err:  # noqa: BLE001
-                        _LOGGER.debug("UGREEN enrich error: %s", err)
-                        item.exif_scanned = True
-                    scanned_since_save += 1
-                    self._enrich_progress["exif_done"] = (
-                        self._enrich_progress.get("exif_done", 0) + 1
-                    )
-                    if scanned_since_save >= _EXIF_BATCH_SAVE:
-                        scanned_since_save = 0
-                        await self._save_cached_items(data)
-                        self.async_set_updated_data(data)
-                    continue
-
-                url = item.url
-                if not url.startswith("file://"):
-                    item.exif_scanned = True
-                    continue
-
-                path = Path(url[len("file://"):])
-                try:
-                    info = await self.hass.async_add_executor_job(
-                        _read_local_exif, path
-                    )
-                except asyncio.CancelledError:
-                    raise
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.debug("EXIF: executor error for %s: %s", path, err)
-                    info = {}
-
-                if "captured_at" in info:
-                    item.captured_at = info["captured_at"]
-                if "description" in info:
-                    item.description = info["description"]
-                if "latitude" in info and "longitude" in info:
-                    item.latitude = info["latitude"]
-                    item.longitude = info["longitude"]
-                item.exif_scanned = True
-
-                scanned_since_save += 1
-                self._enrich_progress["exif_done"] = (
-                    self._enrich_progress.get("exif_done", 0) + 1
-                )
-
-                if scanned_since_save >= _EXIF_BATCH_SAVE:
-                    scanned_since_save = 0
-                    await self._save_cached_items(data)
-                    self.async_set_updated_data(data)
+                pending += 1
+                if pending >= _EXIF_BATCH_SAVE:
+                    pending = 0
+                    await self._flush_enrichment(data)
 
             # Flush any tail items before the geocode phase.
-            if scanned_since_save:
-                await self._save_cached_items(data)
-                self.async_set_updated_data(data)
+            if pending:
+                await self._flush_enrichment(data)
 
             await self._geocode_items_background(data)
         except asyncio.CancelledError:
@@ -2956,6 +3280,8 @@ class AlbumCoordinator(DataUpdateCoordinator):
                     self._geocode_cache[key] = place
                     label = _format_place(place, home)
                     for item in group:
+                        if label is None and item.location and not item.location_geocoded:
+                            continue  # Keep the service's name over none.
                         item.location, item.location_geocoded = label, True
                     unsaved += 1
 
@@ -2963,8 +3289,8 @@ class AlbumCoordinator(DataUpdateCoordinator):
 
                 if unsaved >= _GEOCODE_BATCH_SAVE:
                     unsaved = 0
+                    # The place cache relabels photos, so save the full list only at the end.
                     await self._save_geocode_cache()
-                    await self._save_cached_items(data)
                     self.async_set_updated_data(data)
         finally:
             if unsaved:
@@ -3039,15 +3365,17 @@ class AlbumCoordinator(DataUpdateCoordinator):
         self,
         session,
         max_items: int,
+        album_url: str | None = None,
     ) -> dict[str, Any]:
         """Call the publicalbum.org API with automatic fallback on param errors.
 
         Tries with image dimensions first (1920×1080), then without them
         if the API rejects the size parameters.
         """
+        album_url = album_url or self.album_url
         param_sets: list[dict[str, Any]] = [
             {
-                "sharedLink": self.album_url,
+                "sharedLink": album_url,
                 "imageWidth": 1920,
                 "imageHeight": 1080,
                 "includeThumbnails": False,
@@ -3056,7 +3384,7 @@ class AlbumCoordinator(DataUpdateCoordinator):
                 "maxResults": max_items,
             },
             {
-                "sharedLink": self.album_url,
+                "sharedLink": album_url,
                 "includeThumbnails": False,
                 "attachMetadata": True,
                 "maxResults": max_items,
@@ -3105,10 +3433,82 @@ class AlbumCoordinator(DataUpdateCoordinator):
         )
 
     async def _update_google_shared(self) -> dict[str, Any]:
-        if not self.album_url:
+        urls = getattr(self, "album_urls", None) or ([self.album_url] if self.album_url else [])
+        if not urls:
             raise UpdateFailed("Missing album URL")
 
         session = async_get_clientsession(self.hass)
+
+        if len(urls) == 1:
+            data = await self._fetch_google_album(session, urls[0])
+            _tag_album(data.get("items") or [], urls[0])
+            return data
+
+        # Several shared albums: fetch each, then merge into one pool. One
+        # album failing must not empty the slideshow, so its photos from the
+        # last successful refresh are kept until it loads again.
+        item_lists: list[list[MediaItem]] = []
+        failed: list[str] = []
+        last_error: Exception | None = None
+        for index, url in enumerate(urls, start=1):
+            try:
+                data = await self._fetch_google_album(session, url)
+            except Exception as err:  # noqa: BLE001 - one album must not sink the rest
+                last_error = err
+                failed.append(url)
+                _LOGGER.warning(
+                    "Google shared album %d of %d could not be loaded (%s); "
+                    "keeping its previously loaded photos",
+                    index, len(urls), err,
+                )
+                item_lists.append(await self._previous_album_items(url))
+                continue
+            items = data.get("items") or []
+            _tag_album(items, url)
+            item_lists.append(items)
+
+        if len(failed) == len(urls):
+            raise UpdateFailed(
+                f"None of the {len(urls)} Google shared albums could be loaded: {last_error}"
+            )
+        items = _merge_album_items(item_lists)
+        if not items:
+            raise UpdateFailed("No photos returned from the Google shared albums")
+        _LOGGER.info(
+            "Album scraper: combined %d shared albums into %d photos%s",
+            len(urls), len(items),
+            f" ({len(failed)} album(s) served from the last refresh)" if failed else "",
+        )
+        return {"title": self.entry.title, "items": items}
+
+    async def _previous_album_items(self, album_url: str) -> list[MediaItem]:
+        """Photos from ``album_url`` as of the last successful refresh.
+
+        Looks at the in-memory data first, then the on-disk items cache (after
+        a restart the in-memory data is empty, and memory may hold other
+        albums but none of this one).
+
+        Items saved before albums were tracked have no ``source_album_url``.
+        They can only come from the entry's original single album: editing
+        the album list clears the cache. So they count as the first album.
+        """
+        primary = self.album_urls[0] if getattr(self, "album_urls", None) else self.album_url
+
+        def from_album(items: list[MediaItem] | None) -> list[MediaItem]:
+            return [
+                item for item in items or []
+                if (item.source_album_url or primary) == album_url
+            ]
+
+        memory = (self.data or {}).get("items") if isinstance(self.data, dict) else None
+        matching = from_album(memory)
+        if matching:
+            return matching
+        cached = await self._load_cached_items()
+        return from_album((cached or {}).get("items"))
+
+    async def _fetch_google_album(self, session, album_url: str) -> dict[str, Any]:
+        """Fetch one Google Photos shared album: ``{"title", "items"}``."""
 
         # Try direct scrape first - paginates via Google's batchexecute RPC
         # to bypass publicalbum.org's ~300 cap.
@@ -3121,7 +3521,7 @@ class AlbumCoordinator(DataUpdateCoordinator):
             from . import google_scraper
 
             scraped_title, scraped_items, video_keys = await google_scraper.fetch_album(
-                session, self.album_url
+                session, album_url
             )
         except Exception as err:  # never let scrape failure break the integration
             _LOGGER.debug(
@@ -3143,7 +3543,7 @@ class AlbumCoordinator(DataUpdateCoordinator):
             }
 
         try:
-            data = await self._call_publicalbum(session, 500)
+            data = await self._call_publicalbum(session, 500, album_url)
         except UpdateFailed:
             if scraped_items:
                 _LOGGER.info(
