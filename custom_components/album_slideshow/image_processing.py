@@ -207,7 +207,9 @@ def render_image(
                 if fill_mode == FILL_CONTAIN:
                     processed = _resize_contain(frame_rgba, width, height)
                 elif fill_mode == FILL_BLUR:
-                    processed = _blur_fill(frame_rgba, width, height)
+                    processed = _blur_fill(
+                        frame_rgba, width, height, brightness=blur_brightness
+                    )
                 else:
                     processed = _resize_cover(frame_rgba, width, height, hints)
                 # Flatten frame to RGB so WebP encoder doesn't process unused alpha
@@ -755,12 +757,6 @@ def _blur_fill(
     hints: CropHints | None = None,
     brightness: float = 1.0,
 ) -> Image.Image:
-    bg = blurred_small.resize((target_w, target_h), Image.Resampling.BILINEAR)
-    safe_close(blurred_small)
-    if brightness < 1:
-        dimmed = ImageEnhance.Brightness(bg).enhance(max(0.0, brightness))
-        safe_close(bg)
-        bg = dimmed
     src_w, src_h = img.size
     if src_w <= 0 or src_h <= 0:
         return Image.new("RGB", (target_w, target_h), (0, 0, 0))
@@ -790,6 +786,10 @@ def _blur_fill(
 
     bg = blurred_small.resize((target_w, target_h), Image.Resampling.BILINEAR)
     safe_close(blurred_small)
+    if brightness < 1:
+        dimmed = ImageEnhance.Brightness(bg).enhance(max(0.0, brightness))
+        safe_close(bg)
+        bg = dimmed
 
     # 2. Render foreground image (use BILINEAR for animations, LANCZOS for stills)
     fg_scale = min(target_w / src_w, target_h / src_h)
