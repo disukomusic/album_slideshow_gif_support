@@ -249,17 +249,15 @@ def pair_images(
     hints2: CropHints | None = None,
     blur_brightness: float = 1.0,
 ) -> Image.Image:
+
     canvas_mode = "RGBA" if transparent_divider else "RGB"
 
     if portrait_canvas:
         top_h = max(1, (target_h - divider) // 2)
         bottom_h = max(1, target_h - divider - top_h)
-        top_img = render_image(img1, fill_mode, target_w, top_h, hints1, blur_brightness)
-        bottom_img = render_image(img2, fill_mode, target_w, bottom_h, hints2, blur_brightness)
-        canvas.paste(top_img.convert(canvas_mode), (0, 0))
-        canvas.paste(bottom_img.convert(canvas_mode), (0, top_h + divider))
-        safe_close(top_img)
-        safe_close(bottom_img)
+        img1_rendered = render_image(img1, fill_mode, target_w, top_h, hints1, blur_brightness)
+        img2_rendered = render_image(img2, fill_mode, target_w, bottom_h, hints2, blur_brightness)
+        pos1, pos2 = (0, 0), (0, top_h + divider)
     else:
         left_w = max(1, (target_w - divider) // 2)
         right_w = max(1, target_w - divider - left_w)
@@ -291,15 +289,9 @@ def pair_images(
             safe_close(img2_rendered)
         return canvas
 
-    left_w = max(1, (target_w - divider) // 2)
-    right_w = max(1, target_w - divider - left_w)
-    left_img = render_image(img1, fill_mode, left_w, target_h, hints1, blur_brightness)
-    right_img = render_image(img2, fill_mode, right_w, target_h, hints2, blur_brightness)
-    canvas.paste(left_img.convert(canvas_mode), (0, 0))
-    canvas.paste(right_img.convert(canvas_mode), (left_w + divider, 0))
-    safe_close(left_img)
-    safe_close(right_img)
-    return canvas
+    frames1 = [img1_rendered, *(getattr(img1_rendered, "_frames", None) or [])]
+    frames2 = [img2_rendered, *(getattr(img2_rendered, "_frames", None) or [])]
+    max_frames = max(len(frames1), len(frames2))
 
     src_anim = (
         img1_rendered
@@ -313,6 +305,8 @@ def pair_images(
     try:
         for i in range(max_frames):
             canvas = Image.new(canvas_mode, (target_w, target_h), divider_fill)
+            if transparent_divider:
+                canvas.info["keep_alpha"] = True
             _paste_clean(canvas, frames1[i % len(frames1)], pos1)
             _paste_clean(canvas, frames2[i % len(frames2)], pos2)
             paired_frames.append(canvas)
@@ -326,7 +320,6 @@ def pair_images(
     res.is_animated = True
     res._frames = paired_frames[1:]
     return res
-
 def render_pair_photo(
     data: bytes,
     photo_position: int,
@@ -762,7 +755,8 @@ def _blur_fill(
     hints: CropHints | None = None,
     brightness: float = 1.0,
 ) -> Image.Image:
-    bg = _resize_cover(img, target_w, target_h).filter(ImageFilter.GaussianBlur(radius=24))
+    bg = blurred_small.resize((target_w, target_h), Image.Resampling.BILINEAR)
+    safe_close(blurred_small)
     if brightness < 1:
         dimmed = ImageEnhance.Brightness(bg).enhance(max(0.0, brightness))
         safe_close(bg)
